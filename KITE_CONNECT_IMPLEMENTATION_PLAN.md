@@ -54,11 +54,14 @@ Each normalized series now has a timestamped manifest with hashes for the raw
 and normalized files, observed instrument tokens, OHLCV/session diagnostics,
 corporate-action status, and historical-identity status. Daily bars are trimmed
 to the latest completed session where the sourced NSE calendar can establish
-that boundary. Sourced NSE cash-market calendars now cover 2021–2026, including
-published amendments and Muhurat/Sunday sessions. The available 410-session
-benchmark from 1 April 2025 through 26 November 2026 matches the calendar
-exactly. 2027 remains unsupported until its official calendar is published and
-reconciled.
+that boundary. Sourced NSE cash-market calendars now cover 2020–2026, including
+dated amendments, Muhurat sessions, and special Saturday/Sunday sessions. The
+official six-year Nifty 50 price/TRI archive and a six-year TCS Kite archive
+each contain 1,487 sessions matching the calendar exactly. Kite bars remain
+unadjusted and current-token mapped; the TCS series is not backtest eligible.
+The running local API predates the calendar extension and needs a controlled
+restart plus fresh login to verify the updated provider path. 2027 remains
+unsupported until its official calendar is published and reconciled.
 
 Kite's current master is a current listing snapshot only. It cannot recover
 delisted instruments or point-in-time membership. Provider candles are kept

@@ -34,9 +34,9 @@ NSE_HOLIDAYS_BY_YEAR = {
     2023: {
         date(2023, 1, 26), date(2023, 3, 7), date(2023, 3, 30),
         date(2023, 4, 4), date(2023, 4, 7), date(2023, 4, 14),
-        date(2023, 5, 1), date(2023, 6, 28), date(2023, 8, 15),
+        date(2023, 5, 1), date(2023, 6, 29), date(2023, 8, 15),
         date(2023, 9, 19), date(2023, 10, 2), date(2023, 10, 24),
-        date(2023, 11, 27), date(2023, 12, 25),
+        date(2023, 11, 14), date(2023, 11, 27), date(2023, 12, 25),
     },
     2024: {
         date(2024, 1, 22), date(2024, 1, 26), date(2024, 3, 8),
@@ -44,7 +44,7 @@ NSE_HOLIDAYS_BY_YEAR = {
         date(2024, 4, 17), date(2024, 5, 1), date(2024, 5, 20),
         date(2024, 6, 17), date(2024, 7, 17), date(2024, 8, 15),
         date(2024, 10, 2), date(2024, 11, 1), date(2024, 11, 15),
-        date(2024, 12, 25),
+        date(2024, 11, 20), date(2024, 12, 25),
     },
     2025: {
         date(2025, 2, 26), date(2025, 3, 14), date(2025, 3, 31),
@@ -72,13 +72,23 @@ NSE_CALENDAR_SOURCE_URLS = {
     2020: "https://nsearchives.nseindia.com/content/circulars/CMTR42877.pdf",
     2021: "https://archives.nseindia.com/content/circulars/CMTR46623.pdf",
     2022: "https://archives.nseindia.com/content/circulars/CMTR50560.pdf",
-    2023: "https://archives.nseindia.com/content/circulars/CMTR54757.pdf",
+    2023: (
+        "https://archives.nseindia.com/content/circulars/CMTR54757.pdf",
+        "https://nsearchives.nseindia.com/content/circulars/CMTR57285.pdf",
+    ),
     2024: (
         "https://nsearchives.nseindia.com/content/circulars/CMTR59722.pdf",
         "https://nsearchives.nseindia.com/content/circulars/CMTR60338.pdf",
         "https://nsearchives.nseindia.com/content/circulars/CMTR61518.pdf",
+        "https://nsearchives.nseindia.com/content/circulars/CMTR64960.pdf",
+        "https://nsearchives.nseindia.com/content/circulars/MSD60340.pdf",
+        "https://nsearchives.nseindia.com/content/circulars/MSD60677.pdf",
+        "https://nsearchives.nseindia.com/content/circulars/MSD61893.pdf",
     ),
-    2025: "https://nsearchives.nseindia.com/content/circulars/CMTR65587.pdf",
+    2025: (
+        "https://nsearchives.nseindia.com/content/circulars/CMTR65587.pdf",
+        "https://nsearchives.nseindia.com/content/circulars/CMTR65729.pdf",
+    ),
     2026: (
         "https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf",
         "https://nsearchives.nseindia.com/content/circulars/CMTR72260.pdf",
@@ -97,8 +107,8 @@ NSE_SPECIAL_TRADING_DAYS_BY_YEAR = {
     2021: {date(2021, 11, 4)},
     2022: {date(2022, 10, 24)},
     2023: {date(2023, 11, 12)},
-    2024: {date(2024, 11, 1)},
-    2025: {date(2025, 10, 21)},
+    2024: {date(2024, 1, 20), date(2024, 3, 2), date(2024, 5, 18), date(2024, 11, 1)},
+    2025: {date(2025, 2, 1), date(2025, 10, 21)},
     2026: {date(2026, 2, 1), date(2026, 11, 8)},
 }
 
@@ -127,7 +137,7 @@ def is_nse_trading_day(check_date):
 def get_expected_nse_sessions(start_date, end_date):
     """Return known NSE cash sessions for an inclusive date range.
 
-    Sourced calendar records are available for 2021–2026. Do not infer future
+    Sourced calendar records are available for 2020–2026. Do not infer future
     sessions from weekdays when a year is unavailable; callers should report
     coverage as unverified instead. 2027 remains intentionally unavailable
     until NSE publishes and the calendar is reconciled.

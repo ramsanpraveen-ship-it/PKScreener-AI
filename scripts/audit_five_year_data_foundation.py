@@ -9,11 +9,12 @@ import hashlib
 import json
 from pathlib import Path
 import sys
+from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from nse_calendar import NSE_HOLIDAYS_BY_YEAR  # noqa: E402
+from nse_calendar import NSE_HOLIDAYS_BY_YEAR, get_expected_nse_sessions  # noqa: E402
 from nifty500_membership import NIFTY500_EVENTS  # noqa: E402
 
 TARGET_START = date(2021, 11, 26)
@@ -44,7 +45,7 @@ def csv_date_summary(path: Path, date_column: str | None = None) -> dict:
                 dates.append(date.fromisoformat(str(row[date_col])[:10]))
             except (TypeError, ValueError, KeyError):
                 invalid += 1
-    return {
+    result = {
         "exists": True,
         "columns": columns,
         "rows": len(dates),
@@ -53,6 +54,65 @@ def csv_date_summary(path: Path, date_column: str | None = None) -> dict:
         "end": max(dates).isoformat() if dates else None,
         "sha256": sha256(path),
     }
+    if dates:
+        try:
+            expected = set(get_expected_nse_sessions(min(dates), max(dates)))
+            actual = set(dates)
+            result.update({
+                "calendar_session_count": len(expected),
+                "missing_calendar_sessions": len(expected - actual),
+                "unexpected_calendar_sessions": len(actual - expected),
+                "calendar_matches_archive": expected == actual,
+            })
+        except ValueError as error:
+            result.update({"calendar_matches_archive": False, "calendar_unavailable_reason": str(error)})
+    return result
+
+
+def kite_csv_summary(path: Path) -> dict:
+    if not path.exists():
+        return {"exists": False}
+    required = {"Timestamp", *OHLCV_COLUMNS}
+    dates, stamps = [], set()
+    duplicates = invalid = 0
+    with path.open(newline="", encoding="utf-8-sig") as source:
+        reader = csv.DictReader(source)
+        columns = set(reader.fieldnames or [])
+        for row in reader:
+            try:
+                stamp = datetime.fromisoformat(row["Timestamp"].replace("Z", "+00:00"))
+                if stamp.tzinfo is None:
+                    raise ValueError("timestamp lacks timezone")
+                local_day = stamp.astimezone(ZoneInfo("Asia/Kolkata")).date()
+                key = stamp.isoformat()
+                duplicates += key in stamps
+                stamps.add(key)
+                dates.append(local_day)
+            except (TypeError, ValueError, KeyError):
+                invalid += 1
+    result = {
+        "exists": True,
+        "columns_missing": sorted(required - columns),
+        "rows": len(dates),
+        "duplicate_timestamps": duplicates,
+        "invalid_rows": invalid,
+        "local_start": min(dates).isoformat() if dates else None,
+        "local_end": max(dates).isoformat() if dates else None,
+        "sha256": sha256(path),
+    }
+    if dates:
+        try:
+            expected = set(get_expected_nse_sessions(min(dates), max(dates)))
+            actual = set(dates)
+            result.update({
+                "calendar_session_count": len(expected),
+                "missing_calendar_sessions": len(expected - actual),
+                "unexpected_calendar_sessions": len(actual - expected),
+                "calendar_matches_archive": expected == actual,
+            })
+        except ValueError as error:
+            result.update({"calendar_matches_archive": False, "calendar_unavailable_reason": str(error)})
+    return result
 
 
 def stock_archive_summary(stocks_dir: Path) -> dict:
@@ -98,10 +158,15 @@ def stock_archive_summary(stocks_dir: Path) -> dict:
     }
 
 
-def build_report(data_dir: Path) -> dict:
+def build_report(data_dir: Path, benchmark_dir: Path | None = None) -> dict:
     manifest_path = data_dir / "universe_manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {}
-    price_path, tri_path = data_dir / "nifty50_price.csv", data_dir / "nifty50_tri.csv"
+    if benchmark_dir is None:
+        candidate = ROOT / "data" / "historical_archives" / f"nifty50_{WARMUP_START}_{TARGET_END}"
+        benchmark_dir = candidate if candidate.is_dir() else data_dir
+    benchmark_manifest_path = benchmark_dir / "benchmark_manifest.json"
+    benchmark_manifest = json.loads(benchmark_manifest_path.read_text(encoding="utf-8")) if benchmark_manifest_path.exists() else {}
+    price_path, tri_path = benchmark_dir / "nifty50_price.csv", benchmark_dir / "nifty50_tri.csv"
     price = csv_date_summary(price_path)
     tri = csv_date_summary(tri_path)
     price_dates = set()
@@ -128,17 +193,29 @@ def build_report(data_dir: Path) -> dict:
 
     calendar_years = sorted(NSE_HOLIDAYS_BY_YEAR)
     membership_dates = sorted({event["effective_date"] for event in NIFTY500_EVENTS})
-    kite_manifests = sorted((ROOT / "data" / "kite_market_data" / "history").glob("*.manifest.json"))
-    kite_series = []
-    for path in kite_manifests:
+    history_dir = ROOT / "data" / "kite_market_data" / "history"
+    latest_manifests: dict[tuple[str, str], tuple[Path, dict]] = {}
+    for path in sorted(history_dir.glob("*.manifest.json")):
         item = json.loads(path.read_text(encoding="utf-8"))
+        key = (item.get("symbol", ""), item.get("interval", ""))
+        prior = latest_manifests.get(key)
+        if prior is None or item.get("retrieved_at_utc", "") > prior[1].get("retrieved_at_utc", ""):
+            latest_manifests[key] = (path, item)
+    kite_series = []
+    for (symbol, interval), (path, item) in sorted(latest_manifests.items()):
+        normalized = history_dir / item.get("normalized_file", "")
         kite_series.append({
-            "symbol": item.get("symbol"), "interval": item.get("interval"),
+            "symbol": symbol, "interval": interval,
             "bar_count": item.get("bar_count"), "first_bar_utc": item.get("first_bar_utc"),
             "last_bar_utc": item.get("last_bar_utc"),
             "adjustment_status": item.get("adjustment_status"),
             "corporate_actions_status": item.get("corporate_actions_status"),
+            "instrument_mapping_status": item.get("instrument_mapping_status"),
             "backtest_eligible": item.get("backtest_eligible", False),
+            "provider_latest_request_session_coverage_verified": item.get("quality", {}).get("session_coverage_verified", False),
+            "calendar_unavailable_reason": item.get("quality", {}).get("calendar_unavailable_reason"),
+            "quality": item.get("quality"),
+            "archive": kite_csv_summary(normalized),
             "manifest_sha256": sha256(path),
         })
 
@@ -187,7 +264,10 @@ def build_report(data_dir: Path) -> dict:
             "price": price, "tri": tri,
             "price_tri_dates_match": price_tri_match,
             "covers_required_window": benchmark_covers,
-            "source": manifest.get("benchmark_source"),
+            "source": benchmark_manifest.get("price_source") or manifest.get("benchmark_source"),
+            "archive_manifest_sha256": sha256(benchmark_manifest_path) if benchmark_manifest_path.exists() else None,
+            "session_calendar_verified": benchmark_manifest.get("session_calendar_verified", False),
+            "calendar_validation": benchmark_manifest.get("calendar_validation"),
         },
         "calendar": {
             "sourced_years": calendar_years,
@@ -214,13 +294,14 @@ def build_report(data_dir: Path) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=ROOT / "data" / "backtest")
+    parser.add_argument("--benchmark-dir", type=Path, help="Official benchmark archive directory; defaults to the five-year archive when present")
     parser.add_argument("--output", type=Path, default=ROOT / "data" / "backtest" / "reports" / "five_year_foundation_audit.json")
     parser.add_argument("--overwrite", action="store_true", help="Replace only the report output path")
     args = parser.parse_args()
     output = args.output.resolve()
     if output.exists() and not args.overwrite:
         parser.error(f"Refusing to overwrite existing report: {output}")
-    report = build_report(args.data_dir.resolve())
+    report = build_report(args.data_dir.resolve(), args.benchmark_dir.resolve() if args.benchmark_dir else None)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({"output": str(output), "overall_status": report["overall_status"],

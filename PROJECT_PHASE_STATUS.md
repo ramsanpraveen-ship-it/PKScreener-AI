@@ -47,9 +47,9 @@ Artifacts:
 
 - Yahoo Finance remains the primary free source. It can omit or delay bars, so it is not treated as authoritative.
 - Official NSE daily security bhavcopy is the fallback for completed daily EQ bars. It does not provide a free live intraday feed. Scans are therefore completed-session research scans, not live quotes.
-- Zerodha Kite Connect market-data access is paid. Read-only OAuth succeeded on 30 November 2026, and a current 10,371-row NSE instrument-master snapshot plus an 11-candle INFY sample were archived. The sample is unadjusted, has unverified session coverage, and is not backtest eligible. A duplicate daily-bar failure across long-range chunk boundaries was reproduced; the chunk fix is implemented and unit-tested but awaits an API restart and live recheck. No live-session WebSocket validation has occurred; order placement remains disabled.
+- Zerodha Kite Connect market-data access is paid. Read-only OAuth succeeded on 30 November 2026, and a current 10,371-row NSE instrument-master snapshot is archived. A six-year TCS daily archive contains 1,487 bars with no duplicate timestamps and exact calendar-session coverage, but its prices are unadjusted and historical instrument identity is unverified, so it is not backtest eligible. The currently running API predates the local 2020–2026 calendar update and still reports calendar coverage unavailable for older history. A short live-session WebSocket validation remains outstanding; order placement remains disabled.
 - A read-only Kite WebSocket monitor is implemented for explicitly selected current NSE EQ symbols. It enforces the documented per-connection cap, reconnects/resubscribes through Zerodha's client, tracks stale ticks, saves quote observations, and now produces separate tick-observed one-minute bars plus fresh-quote open-paper threshold alerts. These do not affect strategy signals, paper accounting, or daily history.
-- The 16:00 IST daily publication cutoff is a heuristic. Sourced NSE calendars now cover 2021–2026 with 2024/2026 amendments and listed special sessions. 2027 remains fail-closed pending official publication.
+- The 16:00 IST daily publication cutoff is a heuristic. Sourced NSE calendars now cover 2020–2026, including dated holiday amendments, 2024 disaster-recovery Saturday sessions, and the February 2025/2026 budget sessions. Calendar dates match the six-year Kite sample and benchmark exactly. 2027 remains fail-closed pending official publication.
 - Corporate-action adjustment continuity is guarded, but complete historical adjustment provenance still needs validation before long-window backtests.
 
 ## Historical evaluation work
@@ -59,7 +59,7 @@ Artifacts:
 - Each saved run now writes a separate assumptions JSON with the metrics, trades, and equity curve.
 - Focused deterministic backtest tests: 11 passed.
 - Attempted the requested 26 Nov 2021–26 Nov 2026 run; it stopped before simulation because the five-year bundle was absent.
-- Official Nifty Indices historical reports expose Nifty 50 price and Total Return Index reports. The date-range form rejects requests longer than one year, so benchmark data must be acquired in bounded slices. The requested window was visible, but no CSV was saved locally during this check.
+- Official Nifty Indices historical reports expose Nifty 50 price and Total Return Index reports. `historical_benchmark.py` now retrieves bounded, non-overlapping slices and joins them with date checks. A separate archive at `data/historical_archives/nifty50_2020-11-26_2026-11-26/` contains 1,487 aligned price/TRI sessions from 26 November 2020 through 26 November 2026; the official series match the sourced calendar exactly. The frozen six-month bundle was not overwritten.
 - The Nifty 500 page exposes a current constituent download, while the official press-release archive documents reconstitution changes. A complete, reconciled point-in-time history still needs to be assembled; daily security bars and cash actions also need complete coverage and provenance before the engine can be certified.
 
 ### Six-month exploratory replay (26 May–26 November 2026)
@@ -84,7 +84,7 @@ Artifacts:
 
 - The available bundle contains 524 symbol files, 525 membership intervals, and 410 aligned Nifty benchmark sessions. Its documented span is 1 April 2025 through 26 November 2026, so it cannot cover a five-year test plus warm-up.
 - Added `historical_benchmark.py` and `scripts/fetch_historical_benchmarks.py` to retrieve aligned official Nifty 50 price and TRI data into a new, non-overwriting, hash-manifested archive. Price/TRI session mismatches fail closed, and the manifest leaves session-calendar verification false until checked separately.
-- The first 1 October 2020–30 November 2026 download attempt failed because this execution environment could not resolve `www.niftyindices.com`; no partial archive was written. The existing frozen bundle and result files were not changed.
+- The initial long-range download attempt could not resolve the NSE host; a later bounded official fetch succeeded. The six-year archive is hash-manifested and kept separate from the frozen bundle.
 - Added `nifty500_membership.py` with source-attributed, date-effective include/exclude events and reverse application from a later official constituent snapshot. The existing six-month bundle builder now uses this event logic for the September/July 2026 changes instead of bespoke date conditionals.
 - Official NSE Indices publishes a [semi-annual Nifty 500 reconstitution schedule](https://niftyindices.com/resources/index-rebalancing-schedule), with changes announced by dated [press releases](https://www.niftyindices.com/press-release). The event ledger currently covers only the 2026 changes already used by the exploratory bundle; historical membership deltas for the full five-year window still need source reconciliation before replay.
 

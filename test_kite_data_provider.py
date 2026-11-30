@@ -221,6 +221,12 @@ class KiteDataProviderTests(unittest.TestCase):
         from nse_calendar import get_expected_nse_sessions
         self.assertIn(date(2020, 11, 14), get_expected_nse_sessions(date(2020, 11, 14), date(2020, 11, 14)))
         self.assertNotIn(date(2020, 11, 16), get_expected_nse_sessions(date(2020, 11, 16), date(2020, 11, 16)))
+        self.assertIn(date(2023, 6, 28), get_expected_nse_sessions(date(2023, 6, 28), date(2023, 6, 29)))
+        self.assertNotIn(date(2023, 6, 29), get_expected_nse_sessions(date(2023, 6, 28), date(2023, 6, 29)))
+        self.assertNotIn(date(2023, 11, 14), get_expected_nse_sessions(date(2023, 11, 14), date(2023, 11, 14)))
+        for special in (date(2024, 1, 20), date(2024, 3, 2), date(2024, 5, 18), date(2025, 2, 1)):
+            self.assertIn(special, get_expected_nse_sessions(special, special))
+        self.assertNotIn(date(2024, 11, 20), get_expected_nse_sessions(date(2024, 11, 20), date(2024, 11, 20)))
         sessions = get_expected_nse_sessions(date(2026, 11, 7), date(2026, 11, 10))
         self.assertIn(date(2026, 11, 8), sessions)
         self.assertIn(date(2026, 2, 1), get_expected_nse_sessions(date(2026, 2, 1), date(2026, 2, 1)))

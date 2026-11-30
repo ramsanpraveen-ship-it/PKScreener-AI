@@ -4,6 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pandas as pd
+
 from historical_benchmark import HistoricalBenchmarkError, HistoricalBenchmarkService
 
 
@@ -66,6 +68,30 @@ class HistoricalBenchmarkTests(unittest.TestCase):
             self.assertFalse(saved["session_calendar_verified"])
             with self.assertRaisesRegex(FileExistsError, "Refusing to overwrite"):
                 HistoricalBenchmarkService(FakeSession()).archive("2021-01-01", "2021-01-31", target)
+
+    def test_archive_splits_long_ranges_into_nonoverlapping_bounded_requests(self):
+        class ChunkService(HistoricalBenchmarkService):
+            def __init__(self):
+                self.ranges = []
+
+            def fetch(self, start_date, end_date):
+                self.ranges.append((start_date, end_date))
+                index = pd.DatetimeIndex([pd.Timestamp(start_date), pd.Timestamp(end_date)])
+                return pd.Series([100.0, 101.0], index=index, name="Close"), pd.Series(
+                    [200.0, 201.0], index=index, name="Total Return Index"
+                )
+
+        service = ChunkService()
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp) / "bundle"
+            _, manifest = service.archive("2021-01-01", "2022-01-05", target)
+        self.assertGreater(len(service.ranges), 1)
+        for start, end in service.ranges:
+            self.assertLessEqual((end - start).days, 364)
+        for (_, previous_end), (next_start, _) in zip(service.ranges, service.ranges[1:]):
+            self.assertEqual(next_start, previous_end + pd.Timedelta(days=1))
+        self.assertEqual(len(manifest["request_chunks"]), len(service.ranges))
+        self.assertFalse(manifest["session_calendar_verified"])
 
 
 if __name__ == "__main__":

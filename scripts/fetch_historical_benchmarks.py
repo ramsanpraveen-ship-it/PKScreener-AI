@@ -21,7 +21,10 @@ def main():
         parser.exit(1, f"Historical benchmark refresh failed: {error}\n")
     print(f"Archived {manifest['session_count']} aligned price/TRI sessions: {manifest['observed_start']} to {manifest['observed_end']}")
     print(f"Output: {output}")
-    print("NSE session-calendar coverage remains unverified; review before replay use.")
+    if manifest["session_calendar_verified"]:
+        print("NSE session-calendar coverage verified for the archived date range.")
+    else:
+        print("NSE session-calendar coverage is unverified; review before replay use.")
 
 
 if __name__ == "__main__":

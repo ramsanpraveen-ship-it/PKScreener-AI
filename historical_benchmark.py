@@ -1,7 +1,7 @@
 """Download and archive aligned official Nifty 50 price and TRI benchmark series."""
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import math
@@ -12,6 +12,7 @@ import tempfile
 
 import pandas as pd
 import requests
+from nse_calendar import get_expected_nse_sessions
 
 
 NIFTY_REPORTS_URL = "https://www.niftyindices.com/reports/historical-data"
@@ -92,11 +93,56 @@ class HistoricalBenchmarkService:
             )
         return price, tri
 
+    def _fetch_bounded_range(self, start: date, end: date):
+        """Fetch long periods as inclusive slices of at most 365 calendar days."""
+        prices, tris, chunks = [], [], []
+        cursor = start
+        while cursor <= end:
+            chunk_end = min(cursor + timedelta(days=364), end)
+            if end - chunk_end == timedelta(days=1):
+                chunk_end -= timedelta(days=1)
+            price, tri = self.fetch(cursor, chunk_end)
+            prices.append(price)
+            tris.append(tri)
+            chunks.append({
+                "requested_start": cursor.isoformat(),
+                "requested_end": chunk_end.isoformat(),
+                "session_count": int(len(price)),
+            })
+            cursor = chunk_end + timedelta(days=1)
+        combined = []
+        for series, label in ((prices, "price"), (tris, "TRI")):
+            result = pd.concat(series).sort_index()
+            if result.index.has_duplicates:
+                raise HistoricalBenchmarkError(f"Nifty 50 {label} slices contain duplicate dates")
+            combined.append(result)
+        if not combined[0].index.equals(combined[1].index):
+            raise HistoricalBenchmarkError("Nifty 50 price/TRI sessions differ after joining bounded slices")
+        return combined[0], combined[1], chunks
+
     def archive(self, start_date, end_date, output_dir):
         output = Path(output_dir).resolve()
         if output.exists():
             raise FileExistsError(f"Refusing to overwrite existing benchmark archive: {output}")
-        price, tri = self.fetch(start_date, end_date)
+        start = date.fromisoformat(str(start_date)) if not isinstance(start_date, date) else start_date
+        end = date.fromisoformat(str(end_date)) if not isinstance(end_date, date) else end_date
+        if start >= end:
+            raise HistoricalBenchmarkError("Benchmark start_date must be before end_date")
+        price, tri, chunks = self._fetch_bounded_range(start, end)
+        calendar_validation = {"verified": False, "reason": None}
+        try:
+            expected = get_expected_nse_sessions(start, end)
+            observed = [stamp.date() for stamp in price.index]
+            missing = sorted(set(expected) - set(observed))
+            unexpected = sorted(set(observed) - set(expected))
+            calendar_validation = {
+                "verified": not missing and not unexpected,
+                "expected_session_count": len(expected),
+                "missing_sessions": [day.isoformat() for day in missing],
+                "unexpected_sessions": [day.isoformat() for day in unexpected],
+            }
+        except ValueError as error:
+            calendar_validation["reason"] = str(error)
         output.parent.mkdir(parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(prefix=f".{output.name}.", dir=output.parent))
         try:
@@ -106,7 +152,7 @@ class HistoricalBenchmarkService:
             tri.to_frame().to_csv(tri_path, index_label="Date")
             manifest = {
                 "schema_version": 1,
-                "requested_start": str(start_date), "requested_end": str(end_date),
+                "requested_start": start.isoformat(), "requested_end": end.isoformat(),
                 "observed_start": price.index[0].date().isoformat(),
                 "observed_end": price.index[-1].date().isoformat(),
                 "session_count": int(len(price)),
@@ -116,7 +162,9 @@ class HistoricalBenchmarkService:
                 "price_sha256": hashlib.sha256(price_path.read_bytes()).hexdigest(),
                 "tri_sha256": hashlib.sha256(tri_path.read_bytes()).hexdigest(),
                 "price_tri_dates_match": True,
-                "session_calendar_verified": False,
+                "session_calendar_verified": calendar_validation["verified"],
+                "calendar_validation": calendar_validation,
+                "request_chunks": chunks,
                 "live_orders_enabled": False,
             }
             (staging / "benchmark_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
