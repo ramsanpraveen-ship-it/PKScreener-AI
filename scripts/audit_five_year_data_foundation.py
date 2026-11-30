@@ -120,6 +120,62 @@ def kite_csv_summary(path: Path) -> dict:
     return result
 
 
+def membership_interval_summary(path: Path) -> dict:
+    if not path.exists():
+        return {"exists": False, "interval_rows": 0, "coverage_start": None, "coverage_end": None}
+    starts, ends = [], []
+    symbols, sources = set(), set()
+    invalid = missing_source = 0
+    intervals = []
+    with path.open(newline="", encoding="utf-8-sig") as source:
+        for row in csv.DictReader(source):
+            try:
+                start = date.fromisoformat(str(row["valid_from"])[:10])
+                end = date.fromisoformat(str(row["valid_to"])[:10])
+                if end < start:
+                    raise ValueError("interval ends before it starts")
+            except (TypeError, ValueError, KeyError):
+                invalid += 1
+                continue
+            starts.append(start)
+            ends.append(end)
+            symbols.add(str(row.get("symbol") or "").strip().upper())
+            source_url = str(row.get("source_url") or "").strip()
+            missing_source += not bool(source_url)
+            if source_url:
+                sources.add(source_url)
+            intervals.append((start, end))
+
+    start = min(starts) if starts else None
+    end = max(ends) if ends else None
+    session_counts = {}
+    if start and end:
+        try:
+            sessions = get_expected_nse_sessions(start, end)
+            session_counts = {session: 0 for session in sessions}
+            for interval_start, interval_end in intervals:
+                for session in get_expected_nse_sessions(interval_start, interval_end):
+                    session_counts[session] = session_counts.get(session, 0) + 1
+        except ValueError:
+            session_counts = {}
+    count_values = list(session_counts.values())
+    return {
+        "exists": True,
+        "interval_rows": len(intervals),
+        "invalid_intervals": invalid,
+        "coverage_start": start.isoformat() if start else None,
+        "coverage_end": end.isoformat() if end else None,
+        "distinct_symbols": len(symbols - {""}),
+        "unique_source_urls": len(sources),
+        "rows_missing_source": missing_source,
+        "nse_session_count": len(session_counts),
+        "sessions_without_any_member": sum(value == 0 for value in count_values),
+        "min_members_per_session": min(count_values) if count_values else None,
+        "max_members_per_session": max(count_values) if count_values else None,
+        "sha256": sha256(path),
+    }
+
+
 def stock_archive_summary(stocks_dir: Path) -> dict:
     files = sorted(stocks_dir.glob("*.csv"))
     starts, ends = [], []
@@ -187,14 +243,7 @@ def build_report(data_dir: Path, benchmark_dir: Path | None = None) -> dict:
 
     stock = stock_archive_summary(data_dir / "stocks")
     universe_path = data_dir / "universe_history.csv"
-    universe = csv_date_summary(universe_path, "valid_from")
-    universe_rows = 0
-    universe_sources_missing = 0
-    if universe_path.exists():
-        with universe_path.open(newline="", encoding="utf-8-sig") as source:
-            for row in csv.DictReader(source):
-                universe_rows += 1
-                universe_sources_missing += not bool((row.get("source_url") or "").strip())
+    universe = membership_interval_summary(universe_path)
 
     calendar_years = sorted(NSE_HOLIDAYS_BY_YEAR)
     membership_dates = sorted({event["effective_date"] for event in NIFTY500_EVENTS})
@@ -230,8 +279,8 @@ def build_report(data_dir: Path, benchmark_dir: Path | None = None) -> dict:
         and date.fromisoformat(price["start"]) <= WARMUP_START
         and date.fromisoformat(price["end"]) >= TARGET_END
     )
-    universe_start = manifest.get("coverage_start")
-    universe_end = manifest.get("coverage_end")
+    universe_start = universe.get("coverage_start")
+    universe_end = universe.get("coverage_end")
     universe_covers = bool(
         universe_start and universe_end
         and date.fromisoformat(universe_start) <= WARMUP_START
@@ -283,12 +332,17 @@ def build_report(data_dir: Path, benchmark_dir: Path | None = None) -> dict:
             "2027_status": "NOT_VERIFIED",
         },
         "universe": {
-            "manifest_coverage_start": universe_start,
-            "manifest_coverage_end": universe_end,
+            "membership_file_coverage_start": universe_start,
+            "membership_file_coverage_end": universe_end,
+            "manifest_data_coverage_start": manifest.get("coverage_start"),
+            "manifest_data_coverage_end": manifest.get("coverage_end"),
+            "manifest_performance_start": manifest.get("performance_start"),
+            "manifest_performance_end": manifest.get("performance_end"),
             "manifest_claims_point_in_time_complete": manifest.get("complete_point_in_time_history"),
             "covers_required_window": universe_covers,
-            "membership_interval_rows": universe_rows,
-            "membership_rows_missing_source": universe_sources_missing,
+            "membership_interval_rows": universe.get("interval_rows", 0),
+            "membership_rows_missing_source": universe.get("rows_missing_source", 0),
+            "membership_interval_validation": universe,
             "membership_event_count": len(NIFTY500_EVENTS),
             "membership_event_earliest_effective_date": membership_dates[0] if membership_dates else None,
             "membership_event_latest_effective_date": membership_dates[-1] if membership_dates else None,
