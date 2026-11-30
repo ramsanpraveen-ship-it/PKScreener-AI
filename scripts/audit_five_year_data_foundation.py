@@ -16,7 +16,11 @@ sys.path.insert(0, str(ROOT))
 
 from nse_calendar import NSE_HOLIDAYS_BY_YEAR, get_expected_nse_sessions  # noqa: E402
 from nifty500_membership import NIFTY500_EVENTS  # noqa: E402
-from nifty500_review_events import NIFTY500_REVIEW_EVENTS, NIFTY500_REVIEW_NOTICE_COUNT  # noqa: E402
+from nifty500_review_events import (  # noqa: E402
+    NIFTY500_REVIEW_EVENTS,
+    NIFTY500_REVIEW_NOTICE_COUNT,
+    NIFTY500_STANDALONE_EXCLUSION_EVENTS,
+)
 
 TARGET_START = date(2021, 11, 26)
 TARGET_END = date(2026, 11, 26)
@@ -250,8 +254,8 @@ def build_report(data_dir: Path, benchmark_dir: Path | None = None) -> dict:
     blockers.append("Corporate-action and dividend source completeness is unverified.")
     blockers.append("Kite historical sample(s) are unadjusted and explicitly not backtest eligible.")
     blockers.append(
-        "The official core-review event ledger is partial; standalone merger, demerger, "
-        "and removal notices plus the current constituent snapshot are not reconciled."
+        "The official review and standalone-removal event candidates are not fully "
+        "reconciled for symbol identity, EQ-series treatment, and the current constituent snapshot."
     )
 
     return {
@@ -294,7 +298,11 @@ def build_report(data_dir: Path, benchmark_dir: Path | None = None) -> dict:
                 "earliest_effective_date": min(event["effective_date"] for event in NIFTY500_REVIEW_EVENTS),
                 "latest_effective_date": max(event["effective_date"] for event in NIFTY500_REVIEW_EVENTS),
                 "unique_source_pdf_count": len({event["source_url"] for event in NIFTY500_REVIEW_EVENTS}),
-                "standalone_notices_reconciled": False,
+                "standalone_exclusion_event_count": len(NIFTY500_STANDALONE_EXCLUSION_EVENTS),
+                "candidate_event_count": len(NIFTY500_REVIEW_EVENTS) + len(NIFTY500_STANDALONE_EXCLUSION_EVENTS),
+                "symbol_identity_mappings_with_separate_source": sum(
+                    "symbol_source_url" in event for event in NIFTY500_STANDALONE_EXCLUSION_EVENTS
+                ),
                 "accepted_for_backtest": False,
             },
         },

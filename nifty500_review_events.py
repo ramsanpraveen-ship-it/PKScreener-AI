@@ -1,9 +1,10 @@
 """Nifty 500 core-index change events transcribed from official review notices.
 
 This ledger covers periodic/core-index replacement tables found in 35 NSE
-Indices press releases from 2021-03-31 through 2026-09-30. Standalone merger,
-demerger, and delisting notices are not all reconciled here; do not use this
-partial ledger as a complete point-in-time universe without that follow-up.
+Indices press releases from 2021-03-31 through 2026-09-30. A separate list
+captures 15 standalone Nifty 500 exclusions; the ledger still does not cover
+every symbol identity transition, EQ-series treatment, or a reconciled current
+constituent snapshot. Do not use it as a backtest universe yet.
 """
 
 NIFTY500_REVIEW_NOTICE_COUNT = 35
@@ -668,4 +669,42 @@ NIFTY500_REVIEW_EVENTS = [
     {"symbol": 'VEDPOWER', "effective_date": '2026-09-30', "action": 'INCLUDE', "source_url": 'https://www.niftyindices.com/Press_Release/ind_prs10082026.pdf'},
     {"symbol": 'VISL', "effective_date": '2026-09-30', "action": 'INCLUDE', "source_url": 'https://www.niftyindices.com/Press_Release/ind_prs10082026.pdf'},
     {"symbol": 'VOGL', "effective_date": '2026-09-30', "action": 'INCLUDE', "source_url": 'https://www.niftyindices.com/Press_Release/ind_prs10082026.pdf'},
+]
+
+# Standalone exclusions from Nifty 500 index notices. These are retained
+# separately because index names are presented as numbered lists rather than
+# core replacement tables; they require company-symbol mapping evidence.
+NIFTY500_STANDALONE_EXCLUSION_EVENTS = [
+    {"symbol": "JIOFIN", "effective_date": "2023-09-07", "action": "EXCLUDE",
+     "source_url": "https://www.niftyindices.com/Press_Release/ind_prs05092023.pdf"},
+    {"symbol": "RAYMONDLSL", "effective_date": "2024-09-17", "action": "EXCLUDE",
+     "source_url": "https://www.niftyindices.com/Press_Release/ind_prs13092024.pdf",
+     "symbol_source_url": "https://www.niftyindices.com/Press_Release/ind_prs17032025.pdf"},
+    {"symbol": "SANOFICONR", "effective_date": "2024-09-23", "action": "EXCLUDE",
+     "source_url": "https://www.niftyindices.com/Press_Release/ind_prs19092024.pdf",
+     "symbol_source_url": "https://www.sanofi.com/assets/countries/india/docs/consumer-healthcare/media/media-releases/press-release-schil-stock-listing.pdf"},
+    {"symbol": "ITCHOTELS", "effective_date": "2025-02-10", "action": "EXCLUDE",
+     "source_url": "https://www.niftyindices.com/Press_Release/ind_prs06022025_1.pdf"},
+    {"symbol": "ENRIN", "effective_date": "2025-06-27", "action": "EXCLUDE",
+     "source_url": "https://www.niftyindices.com/Press_Release/ind_prs25062025_2.pdf"},
+    {"symbol": "ABLBL", "effective_date": "2025-06-27", "action": "EXCLUDE",
+     "source_url": "https://www.niftyindices.com/Press_Release/ind_prs25062025_2.pdf"},
+    {"symbol": "RAYMONDREL", "effective_date": "2025-07-10", "action": "EXCLUDE",
+     "source_url": "https://www.niftyindices.com/Press_Release/ind_prs08072025.pdf"},
+    {"symbol": "TMCV", "effective_date": "2025-11-17", "action": "EXCLUDE",
+     "source_url": "https://www.niftyindices.com/Press_Release/ind_prs13112025.pdf"},
+    {"symbol": "ADVENTHTL", "effective_date": "2025-11-28", "action": "EXCLUDE",
+     "source_url": "https://www.niftyindices.com/Press_Release/ind_prs26112025.pdf"},
+    {"symbol": "SKFINDUS", "effective_date": "2025-12-15", "action": "EXCLUDE",
+     "source_url": "https://www.niftyindices.com/Press_Release/ind_prs11122025_1.pdf"},
+    {"symbol": "KWIL", "effective_date": "2026-02-24", "action": "EXCLUDE",
+     "source_url": "https://www.niftyindices.com/Press_Release/ind_prs20022026_1.pdf"},
+    {"symbol": "VEDPOWER", "effective_date": "2026-06-19", "action": "EXCLUDE",
+     "source_url": "https://www.niftyindices.com/Press_Release/ind_prs17062026.pdf"},
+    {"symbol": "VISL", "effective_date": "2026-06-19", "action": "EXCLUDE",
+     "source_url": "https://www.niftyindices.com/Press_Release/ind_prs17062026.pdf"},
+    {"symbol": "VAML", "effective_date": "2026-06-23", "action": "EXCLUDE",
+     "source_url": "https://www.niftyindices.com/Press_Release/ind_prs19062026.pdf"},
+    {"symbol": "VOGL", "effective_date": "2026-06-24", "action": "EXCLUDE",
+     "source_url": "https://www.niftyindices.com/Press_Release/ind_prs22062026.pdf"},
 ]
