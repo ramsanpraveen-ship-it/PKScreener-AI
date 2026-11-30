@@ -21,9 +21,12 @@ import time
 import requests
 
 
-DEFAULT_START = date(2021, 11, 26)
+DEFAULT_START = date(2020, 11, 26)
 DEFAULT_END = date(2026, 11, 26)
-CHUNK_DAYS = 180
+# Keep chunks below the observed stale-runtime failure at 180 days. The
+# current provider implementation supports 180-day chunks; 90-day requests
+# are also safe against that still-running older process.
+CHUNK_DAYS = 90
 
 
 def read_symbols(path: Path) -> list[str]:
