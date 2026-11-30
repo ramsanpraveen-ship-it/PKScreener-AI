@@ -40,6 +40,24 @@ class KiteDataProviderTests(unittest.TestCase):
 
     @patch("kite_market_data._credentials", return_value=("key", "secret", "http://localhost"))
     @patch("kite_market_data._get_access_token", return_value="token")
+    def test_instrument_master_is_reused_until_explicit_refresh(self, _token, _credentials):
+        calls = []
+
+        def get(url, **kwargs):
+            calls.append(url)
+            return Response()
+
+        provider = self.provider(get)
+        first = provider.get_instruments()
+        first.loc[:, "tradingsymbol"] = "MUTATED"
+        second = provider.get_instruments()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(second.iloc[0]["tradingsymbol"], "INFY")
+        provider.get_instruments(force_refresh=True)
+        self.assertEqual(len(calls), 2)
+
+    @patch("kite_market_data._credentials", return_value=("key", "secret", "http://localhost"))
+    @patch("kite_market_data._get_access_token", return_value="token")
     def test_historical_candles_are_normalized_and_attributed(self, _token, _credentials):
         def get(url, **kwargs):
             if url.endswith("/instruments/NSE"):

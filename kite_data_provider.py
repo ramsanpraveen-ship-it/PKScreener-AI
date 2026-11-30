@@ -6,7 +6,7 @@ and it does not alter the existing strategy or its backtest inputs.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 import hashlib
 import io
@@ -35,6 +35,7 @@ MAX_CHUNK_DAYS_BY_INTERVAL = {
     "10minute": 7, "5minute": 7, "3minute": 3, "minute": 2,
 }
 HISTORICAL_REQUESTS_PER_SECOND = 3
+INSTRUMENT_MASTER_CACHE_SECONDS = 6 * 60 * 60
 
 
 class MarketDataProvider(Protocol):
@@ -112,6 +113,10 @@ class KiteDataProvider:
     request_get: Callable = requests.get
     sleep: Callable[[float], None] = monotonic_time.sleep
     jitter: Callable[[], float] = random.random
+    instrument_cache_ttl_seconds: float = INSTRUMENT_MASTER_CACHE_SECONDS
+    _instruments_cache: pd.DataFrame | None = field(default=None, init=False, repr=False)
+    _instruments_cached_at: float = field(default=0.0, init=False, repr=False)
+    _instruments_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
 
     def _auth(self):
         return get_authenticated_headers()
@@ -150,29 +155,41 @@ class KiteDataProvider:
                 self.sleep(min(30.0, 0.5 * (2 ** attempt)) + self.jitter() * 0.25)
         raise KiteMarketDataError("PROVIDER_UNAVAILABLE", "Kite market data remained unavailable after retries.") from last_error
 
-    def get_instruments(self) -> pd.DataFrame:
-        """Download the current instrument master; historical snapshots are a separate concern."""
-        headers = self._auth()
-        try:
-            response = self.request_get(f"{KITE_API_BASE}/instruments/NSE", headers=headers, timeout=self.timeout)
-        except requests.RequestException as error:
-            raise KiteMarketDataError("PROVIDER_UNAVAILABLE", "Could not download Kite's NSE instrument master.") from error
-        if response.status_code in (401, 403):
-            invalidate_access_token()
-            raise KiteMarketDataError("AUTH_ERROR", "Kite access token expired or was rejected. Connect Kite again.")
-        if response.status_code >= 400:
-            raise KiteMarketDataError("PROVIDER_ERROR", f"Kite instrument master returned HTTP {response.status_code}.")
-        try:
-            frame = pd.read_csv(io.StringIO(response.text))
-        except (ValueError, pd.errors.ParserError) as error:
-            raise KiteMarketDataError("PROVIDER_ERROR", "Kite returned an invalid instrument master.") from error
-        required = {"instrument_token", "exchange", "tradingsymbol", "name", "instrument_type", "segment", "expiry", "strike", "lot_size", "tick_size"}
-        if not required.issubset(frame.columns):
-            raise KiteMarketDataError("DATA_QUALITY_ERROR", "Kite instrument master is missing required columns.")
-        frame = frame.loc[(frame.exchange == "NSE") & (frame.segment == "NSE")].copy()
-        frame["retrieved_at_utc"] = datetime.now(timezone.utc).isoformat()
-        frame["source"] = "kite_connect"
-        return frame
+    def get_instruments(self, force_refresh: bool = False) -> pd.DataFrame:
+        """Return a cached current master, refreshing at most every six hours.
+
+        The explicit refresh route bypasses the cache. Reusing one provider
+        instance across history requests avoids downloading Kite's full CSV for
+        every symbol while preserving current-token-only provenance.
+        """
+        with self._instruments_lock:
+            now = monotonic_time.monotonic()
+            if (not force_refresh and self._instruments_cache is not None
+                    and now - self._instruments_cached_at < self.instrument_cache_ttl_seconds):
+                return self._instruments_cache.copy()
+            headers = self._auth()
+            try:
+                response = self.request_get(f"{KITE_API_BASE}/instruments/NSE", headers=headers, timeout=self.timeout)
+            except requests.RequestException as error:
+                raise KiteMarketDataError("PROVIDER_UNAVAILABLE", "Could not download Kite's NSE instrument master.") from error
+            if response.status_code in (401, 403):
+                invalidate_access_token()
+                raise KiteMarketDataError("AUTH_ERROR", "Kite access token expired or was rejected. Connect Kite again.")
+            if response.status_code >= 400:
+                raise KiteMarketDataError("PROVIDER_ERROR", f"Kite instrument master returned HTTP {response.status_code}.")
+            try:
+                frame = pd.read_csv(io.StringIO(response.text))
+            except (ValueError, pd.errors.ParserError) as error:
+                raise KiteMarketDataError("PROVIDER_ERROR", "Kite returned an invalid instrument master.") from error
+            required = {"instrument_token", "exchange", "tradingsymbol", "name", "instrument_type", "segment", "expiry", "strike", "lot_size", "tick_size"}
+            if not required.issubset(frame.columns):
+                raise KiteMarketDataError("DATA_QUALITY_ERROR", "Kite instrument master is missing required columns.")
+            frame = frame.loc[(frame.exchange == "NSE") & (frame.segment == "NSE")].copy()
+            frame["retrieved_at_utc"] = datetime.now(timezone.utc).isoformat()
+            frame["source"] = "kite_connect"
+            self._instruments_cache = frame.copy()
+            self._instruments_cached_at = monotonic_time.monotonic()
+            return frame
 
     def _resolve_token(self, symbol: str) -> int:
         instruments = self.get_instruments()
@@ -268,8 +285,13 @@ class KiteDataProvider:
 
     def get_provider_health(self) -> dict:
         auth_state = get_auth_state()
+        with self._instruments_lock:
+            age = (monotonic_time.monotonic() - self._instruments_cached_at
+                   if self._instruments_cache is not None else None)
         return {"provider": "kite_connect", **auth_state, "orders_enabled": False,
-                "historical_rate_limit_per_second": HISTORICAL_REQUESTS_PER_SECOND}
+                "historical_rate_limit_per_second": HISTORICAL_REQUESTS_PER_SECOND,
+                "instrument_master_cache_age_seconds": round(age, 1) if age is not None else None,
+                "instrument_master_cache_fresh": age is not None and age < self.instrument_cache_ttl_seconds}
 
 
 class HistoricalDataService:

@@ -50,6 +50,18 @@ The live-market dashboard now exposes connection health, current-master refresh,
 and a bounded historical candle form with recent bars and explicit
 adjustment/coverage labels.
 
+The API now shares one `KiteDataProvider` instance across health, instrument
+refresh, and historical-ingestion routes. Its current instrument master is
+cached for six hours to avoid downloading the large NSE master once per symbol;
+the protected refresh route bypasses that cache and archives a fresh snapshot.
+The resumable universe-history driver preflights authenticated, orders-disabled
+health and refuses bulk work until the serving process reports a fresh cache.
+An initial candidate-union trial was stopped after repeated instrument-master
+429 responses; 157 of 176 attempted ranges were saved and its checkpoint remains
+available for resume after the API reloads the cache change. The source-side
+cache and provider tests pass, but runtime adoption still requires a controlled
+restart and fresh health check.
+
 Each normalized series now has a timestamped manifest with hashes for the raw
 and normalized files, observed instrument tokens, OHLCV/session diagnostics,
 corporate-action status, and historical-identity status. Daily bars are trimmed

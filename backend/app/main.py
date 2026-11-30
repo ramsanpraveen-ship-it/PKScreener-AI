@@ -53,6 +53,7 @@ KITE_MAX_HISTORY_DAYS = {
     "day": 3650, "60minute": 90, "30minute": 60, "15minute": 30,
     "10minute": 30, "5minute": 14, "3minute": 7, "minute": 3,
 }
+KITE_DATA_PROVIDER = KiteDataProvider()
 
 
 @asynccontextmanager
@@ -329,7 +330,7 @@ def live_market(force: bool = False):
 @app.get("/api/kite/health")
 def kite_health():
     """Return local Kite configuration and archive health without contacting Kite."""
-    provider = KiteDataProvider()
+    provider = KITE_DATA_PROVIDER
     instrument_dir = PROJECT_ROOT / "data" / "kite_market_data" / "instruments"
     snapshots = sorted(instrument_dir.glob("kite_nse_instruments_*.csv")) if instrument_dir.is_dir() else []
     latest_snapshot = snapshots[-1] if snapshots else None
@@ -453,9 +454,9 @@ def stop_kite_stream():
 @app.post("/api/kite/instruments/refresh")
 def refresh_kite_instruments():
     """Download and archive the current NSE master; it is not historical membership."""
-    provider = KiteDataProvider()
+    provider = KITE_DATA_PROVIDER
     try:
-        frame = provider.get_instruments()
+        frame = provider.get_instruments(force_refresh=True)
         path = InstrumentMasterService(provider).refresh(instruments=frame)
     except KiteMarketDataError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
@@ -480,7 +481,7 @@ def ingest_kite_history(body: KiteHistoricalRequest):
     if requested_days > max_days:
         raise HTTPException(status_code=422, detail=f"{body.interval} history is limited to {max_days} calendar days per request")
 
-    provider = KiteDataProvider()
+    provider = KITE_DATA_PROVIDER
     repository = MarketDataRepository()
     try:
         existing = repository.load(symbol, body.interval)
