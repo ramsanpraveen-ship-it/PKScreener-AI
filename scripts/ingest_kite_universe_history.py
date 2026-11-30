@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Resumable, read-only Kite daily-history ingestion through the local API.
+
+The input symbol file must be an explicitly reviewed union of historical
+research-universe symbols. The script never derives a historical universe from
+today's instrument master, and downloaded Kite bars remain research-only until
+identity, adjustment, corporate-action, and session-coverage gates pass.
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import date, timedelta
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+import requests
+
+
+DEFAULT_START = date(2021, 11, 26)
+DEFAULT_END = date(2026, 11, 26)
+CHUNK_DAYS = 180
+
+
+def read_symbols(path: Path) -> list[str]:
+    import csv
+
+    values = []
+    with path.open(newline="", encoding="utf-8-sig") as source:
+        sample = source.read(4096)
+        source.seek(0)
+        if "," in sample:
+            reader = csv.DictReader(source)
+            fields = {str(name).strip().lower(): name for name in (reader.fieldnames or [])}
+            key = fields.get("symbol") or fields.get("tradingsymbol")
+            if key is None:
+                raise ValueError("CSV must contain a symbol or tradingsymbol column")
+            values.extend(str(row.get(key, "")).strip().upper() for row in reader)
+        else:
+            values.extend(line.strip().upper() for line in source)
+    symbols = sorted({value for value in values if value and value.lower() != "symbol"})
+    if not symbols:
+        raise ValueError("The symbol file contains no symbols")
+    if any(not all(char.isalnum() or char in "&.-_" for char in symbol) for symbol in symbols):
+        raise ValueError("The symbol file contains an unsupported symbol")
+    return symbols
+
+
+def chunks(start: date, end: date):
+    cursor = start
+    while cursor <= end:
+        chunk_end = min(cursor + timedelta(days=CHUNK_DAYS - 1), end)
+        yield cursor, chunk_end
+        cursor = chunk_end + timedelta(days=1)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--symbols-file", type=Path, required=True)
+    parser.add_argument("--start", type=date.fromisoformat, default=DEFAULT_START)
+    parser.add_argument("--end", type=date.fromisoformat, default=DEFAULT_END)
+    parser.add_argument("--api-url", default="http://127.0.0.1:8000")
+    parser.add_argument("--state", type=Path, default=Path("data/kite_market_data/universe_ingestion_state.json"))
+    parser.add_argument("--report", type=Path, default=Path("data/kite_market_data/universe_ingestion_report.json"))
+    parser.add_argument("--retry-delay", type=float, default=2.0)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+
+    if args.start > args.end:
+        parser.error("--start must be on or before --end")
+    if args.retry_delay < 0:
+        parser.error("--retry-delay must be nonnegative")
+    symbols = read_symbols(args.symbols_file)
+    plan = [(symbol, left, right) for symbol in symbols for left, right in chunks(args.start, args.end)]
+    input_hash = hashlib.sha256("\n".join(symbols).encode()).hexdigest()
+    if args.dry_run:
+        print(json.dumps({"symbols": len(symbols), "requests": len(plan), "start": str(args.start),
+                          "end": str(args.end), "symbols_sha256": input_hash,
+                          "api_url": args.api_url}, indent=2))
+        return 0
+
+    token = os.environ.get("PKSCREENER_API_TOKEN", "").strip()
+    if not token:
+        parser.error("PKSCREENER_API_TOKEN is required in the environment")
+
+    args.state.parent.mkdir(parents=True, exist_ok=True)
+    identity = {"symbols_sha256": input_hash, "start": str(args.start), "end": str(args.end),
+                "interval": "day", "chunk_days": CHUNK_DAYS}
+    if args.state.exists():
+        state = json.loads(args.state.read_text(encoding="utf-8"))
+        if state.get("identity") != identity:
+            parser.error("State file belongs to a different symbol list or date range; choose another --state path")
+    else:
+        state = {"identity": identity, "completed": {}, "failures": {}}
+
+    session = requests.Session()
+    session.headers.update({"Authorization": f"Bearer {token}"})
+    base = args.api_url.rstrip("/")
+    for number, (symbol, left, right) in enumerate(plan, start=1):
+        key = f"{symbol}:{left}:{right}"
+        if key in state["completed"]:
+            continue
+        response = None
+        error = None
+        for attempt in range(3):
+            try:
+                response = session.post(
+                    f"{base}/api/kite/historical",
+                    json={"symbol": symbol, "interval": "day", "start_date": str(left), "end_date": str(right)},
+                    timeout=(5, 180),
+                )
+                if response.ok:
+                    break
+                error = f"HTTP {response.status_code}: {response.text[:300]}"
+                if response.status_code < 500 and response.status_code != 429:
+                    break
+            except requests.RequestException as exc:
+                error = f"{type(exc).__name__}: {exc}"
+            if attempt < 2:
+                time.sleep(args.retry_delay * (attempt + 1))
+        if response is not None and response.ok:
+            try:
+                payload = response.json()
+                state["completed"][key] = {
+                    "status": payload.get("status"), "candle_count": payload.get("candle_count"),
+                    "start_date": payload.get("start_date"), "end_date": payload.get("end_date"),
+                    "session_coverage_verified": payload.get("session_coverage_verified"),
+                    "adjustment_status": payload.get("adjustment_status"),
+                }
+                state["failures"].pop(key, None)
+            except (ValueError, AttributeError) as exc:
+                state["failures"][key] = f"Invalid API response: {exc}"
+        else:
+            state["failures"][key] = error or "No response from local API"
+        temporary = args.state.with_suffix(args.state.suffix + ".tmp")
+        temporary.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        temporary.replace(args.state)
+        print(f"[{number}/{len(plan)}] {symbol} {left}..{right}: " +
+              ("saved" if key in state["completed"] else "failed"), flush=True)
+
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    report = {
+        "schema_version": 1, "source": "kite_connect", "interval": "day",
+        "requested_start": str(args.start), "requested_end": str(args.end),
+        "symbols_file": str(args.symbols_file), "symbols_sha256": input_hash,
+        "symbol_count": len(symbols), "request_count": len(plan),
+        "completed_request_count": len(state["completed"]), "failed_request_count": len(state["failures"]),
+        "completed": state["completed"], "failures": state["failures"],
+        "adjustment_status": "unadjusted_provider_data",
+        "historical_instrument_identity": "unverified_current_master_mapping",
+        "corporate_actions_status": "not_verified", "backtest_eligible": False,
+        "live_orders_enabled": False,
+    }
+    args.report.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(json.dumps({"completed_requests": report["completed_request_count"],
+                      "failed_requests": report["failed_request_count"],
+                      "report": str(args.report)}, indent=2))
+    return 1 if state["failures"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
