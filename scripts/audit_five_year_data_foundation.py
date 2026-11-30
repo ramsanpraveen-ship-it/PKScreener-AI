@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT))
 
 from nse_calendar import NSE_HOLIDAYS_BY_YEAR, get_expected_nse_sessions  # noqa: E402
 from nifty500_membership import NIFTY500_EVENTS  # noqa: E402
+from nifty500_review_events import NIFTY500_REVIEW_EVENTS, NIFTY500_REVIEW_NOTICE_COUNT  # noqa: E402
 
 TARGET_START = date(2021, 11, 26)
 TARGET_END = date(2026, 11, 26)
@@ -248,7 +249,10 @@ def build_report(data_dir: Path, benchmark_dir: Path | None = None) -> dict:
         blockers.append("One or more stock files lack required OHLCV columns.")
     blockers.append("Corporate-action and dividend source completeness is unverified.")
     blockers.append("Kite historical sample(s) are unadjusted and explicitly not backtest eligible.")
-    blockers.append("Historical Nifty 500 membership events before 2026 are not reconciled.")
+    blockers.append(
+        "The official core-review event ledger is partial; standalone merger, demerger, "
+        "and removal notices plus the current constituent snapshot are not reconciled."
+    )
 
     return {
         "schema_version": 1,
@@ -284,6 +288,15 @@ def build_report(data_dir: Path, benchmark_dir: Path | None = None) -> dict:
             "membership_event_count": len(NIFTY500_EVENTS),
             "membership_event_earliest_effective_date": membership_dates[0] if membership_dates else None,
             "membership_event_latest_effective_date": membership_dates[-1] if membership_dates else None,
+            "official_core_review_ledger": {
+                "event_count": len(NIFTY500_REVIEW_EVENTS),
+                "notice_count": NIFTY500_REVIEW_NOTICE_COUNT,
+                "earliest_effective_date": min(event["effective_date"] for event in NIFTY500_REVIEW_EVENTS),
+                "latest_effective_date": max(event["effective_date"] for event in NIFTY500_REVIEW_EVENTS),
+                "unique_source_pdf_count": len({event["source_url"] for event in NIFTY500_REVIEW_EVENTS}),
+                "standalone_notices_reconciled": False,
+                "accepted_for_backtest": False,
+            },
         },
         "stock_ohlcv": stock,
         "kite_historical_archives": kite_series,
