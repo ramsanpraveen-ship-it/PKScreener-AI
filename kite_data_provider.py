@@ -209,10 +209,19 @@ class KiteDataProvider:
         raw_chunks = []
         cursor = start_dt
         while cursor <= end_dt:
-            chunk_end = min(cursor + timedelta(days=chunk_days - 1), end_dt)
+            if interval == "day":
+                # Kite's daily history ranges are inclusive by session date.
+                # Moving a midnight end forward by one second can request that
+                # same session again, so advance to the next calendar date.
+                chunk_start = datetime.combine(cursor.date(), time.min)
+                chunk_end_date = min(cursor.date() + timedelta(days=chunk_days - 1), end_dt.date())
+                chunk_end = datetime.combine(chunk_end_date, time(23, 59, 59))
+            else:
+                chunk_start = cursor
+                chunk_end = min(cursor + timedelta(days=chunk_days - 1), end_dt)
             payload = self._request_json(
                 f"{KITE_API_BASE}/instruments/historical/{token}/{interval}",
-                params={"from": cursor.strftime("%Y-%m-%d %H:%M:%S"), "to": chunk_end.strftime("%Y-%m-%d %H:%M:%S")},
+                params={"from": chunk_start.strftime("%Y-%m-%d %H:%M:%S"), "to": chunk_end.strftime("%Y-%m-%d %H:%M:%S")},
                 historical=True,
             )
             candles = payload.get("candles", [])
@@ -222,7 +231,10 @@ class KiteDataProvider:
             if not chunk.empty:
                 frames.append(chunk)
             raw_chunks.append({"from": cursor.isoformat(), "to": chunk_end.isoformat(), "candles": candles})
-            cursor = chunk_end + timedelta(seconds=1)
+            cursor = (
+                datetime.combine(chunk_end.date() + timedelta(days=1), time.min)
+                if interval == "day" else chunk_end + timedelta(seconds=1)
+            )
         if frames:
             result = pd.concat(frames, ignore_index=True)
         else:

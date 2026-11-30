@@ -110,8 +110,18 @@ utility at `scripts/fetch_historical_benchmarks.py`. It writes a new archive
 with price/TRI hashes only when both official series have identical session
 dates. Session-calendar verification remains a separate gate, and benchmark
 coverage alone cannot certify the required point-in-time constituent history.
-Local Kite API credentials are configured, but the Kite session is not
-authenticated, so no real Kite history or stream session has been validated.
+On 30 November 2026, read-only OAuth succeeded and the local API reported
+`authenticated=true`, `orders_enabled=false`. The current NSE instrument master
+was archived (10,371 rows). A bounded INFY request returned 11 daily candles
+for 26 November–10 December 2021; those candles are explicitly unadjusted,
+calendar coverage was unverified, and they are not backtest eligible. Attempts
+to extend across the 180-day chunk boundaries exposed repeated daily candles.
+The chunk cursor now advances by calendar date for daily bars and has a
+regression test; the already-running local API has not been restarted to load
+that fix, so the real-history probe must be repeated after restart. The check
+occurred after the NSE session, so no live-session WebSocket validation has
+been completed.
+
 The existing 2026 membership reversal now uses source-attributed dated events
 in `nifty500_membership.py`; older semi-annual and ad-hoc changes still need to
 be reconciled from NSE Indices releases before the point-in-time universe is

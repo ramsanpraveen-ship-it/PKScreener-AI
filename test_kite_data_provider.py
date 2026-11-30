@@ -69,6 +69,31 @@ class KiteDataProviderTests(unittest.TestCase):
 
     @patch("kite_market_data._credentials", return_value=("key", "secret", "http://localhost"))
     @patch("kite_market_data._get_access_token", return_value="token")
+    def test_inclusive_daily_chunk_boundaries_do_not_duplicate_sessions(self, _token, _credentials):
+        candle_ranges = []
+
+        def get(url, **kwargs):
+            if url.endswith("/instruments/NSE"):
+                return Response()
+            params = kwargs["params"]
+            first = datetime.strptime(params["from"], "%Y-%m-%d %H:%M:%S").date()
+            last = datetime.strptime(params["to"], "%Y-%m-%d %H:%M:%S").date()
+            candle_ranges.append((first, last))
+            candles = []
+            current = first
+            while current <= last:
+                candles.append([f"{current.isoformat()}T00:00:00+0530", 100, 102, 99, 101, 100])
+                current += timedelta(days=1)
+            return Response({"candles": candles})
+
+        frame = self.provider(get).get_historical_candles("INFY", "day", "2026-01-01", "2026-08-01")
+        self.assertEqual(len(candle_ranges), 2)
+        self.assertEqual(candle_ranges[0][1] + timedelta(days=1), candle_ranges[1][0])
+        self.assertFalse(frame.index.has_duplicates)
+        self.assertEqual(len(frame), 213)
+
+    @patch("kite_market_data._credentials", return_value=("key", "secret", "http://localhost"))
+    @patch("kite_market_data._get_access_token", return_value="token")
     @patch("kite_data_provider.get_latest_expected_nse_session")
     def test_in_progress_daily_candle_is_not_returned_as_complete(self, latest_session, _token, _credentials):
         today = datetime.now(ZoneInfo("Asia/Kolkata")).date()

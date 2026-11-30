@@ -24,4 +24,6 @@ KITE_REDIRECT_URL="$(sed -n 's/^KITE_REDIRECT_URL=//p' "$ENV_FILE" | tail -n 1)"
 [ -z "$KITE_REDIRECT_URL" ] || export KITE_REDIRECT_URL
 cd "$ROOT_DIR"
 API_PORT="${PKSCREENER_API_PORT:-8000}"
-exec .venv/bin/uvicorn backend.app.main:app --host 127.0.0.1 --port "$API_PORT"
+# Do not log request query strings: Kite's one-time OAuth callback includes a
+# request_token in its query parameters.
+exec .venv/bin/uvicorn backend.app.main:app --host 127.0.0.1 --port "$API_PORT" --no-access-log
