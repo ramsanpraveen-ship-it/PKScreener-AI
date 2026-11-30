@@ -10,6 +10,13 @@ IST = ZoneInfo("Asia/Kolkata")
 # because Saturdays and Sundays are closed unless explicitly listed as special
 # trading sessions below.
 NSE_HOLIDAYS_BY_YEAR = {
+    # NSE/CMTR/42877 (Trading holidays for calendar year 2020).
+    2020: {
+        date(2020, 2, 21), date(2020, 3, 10), date(2020, 4, 2),
+        date(2020, 4, 6), date(2020, 4, 10), date(2020, 4, 14),
+        date(2020, 5, 1), date(2020, 5, 25), date(2020, 10, 2),
+        date(2020, 11, 16), date(2020, 11, 30), date(2020, 12, 25),
+    },
     2021: {
         date(2021, 1, 26), date(2021, 3, 11), date(2021, 3, 29),
         date(2021, 4, 2), date(2021, 4, 14), date(2021, 4, 21),
@@ -62,6 +69,7 @@ NSE_HOLIDAYS_BY_YEAR = {
 
 # Primary circulars and dated amendments that define the records above.
 NSE_CALENDAR_SOURCE_URLS = {
+    2020: "https://nsearchives.nseindia.com/content/circulars/CMTR42877.pdf",
     2021: "https://archives.nseindia.com/content/circulars/CMTR46623.pdf",
     2022: "https://archives.nseindia.com/content/circulars/CMTR50560.pdf",
     2023: "https://archives.nseindia.com/content/circulars/CMTR54757.pdf",
@@ -85,6 +93,7 @@ NSE_CALENDAR_SOURCE_URLS = {
 # Annual holiday/special-session dates are recorded in the corresponding
 # NSE_CALENDAR_SOURCE_URLS entries above.
 NSE_SPECIAL_TRADING_DAYS_BY_YEAR = {
+    2020: {date(2020, 11, 14)},
     2021: {date(2021, 11, 4)},
     2022: {date(2022, 10, 24)},
     2023: {date(2023, 11, 12)},

@@ -219,6 +219,8 @@ class KiteDataProviderTests(unittest.TestCase):
 
     def test_session_calendar_includes_special_day_and_rejects_unknown_year(self):
         from nse_calendar import get_expected_nse_sessions
+        self.assertIn(date(2020, 11, 14), get_expected_nse_sessions(date(2020, 11, 14), date(2020, 11, 14)))
+        self.assertNotIn(date(2020, 11, 16), get_expected_nse_sessions(date(2020, 11, 16), date(2020, 11, 16)))
         sessions = get_expected_nse_sessions(date(2026, 11, 7), date(2026, 11, 10))
         self.assertIn(date(2026, 11, 8), sessions)
         self.assertIn(date(2026, 2, 1), get_expected_nse_sessions(date(2026, 2, 1), date(2026, 2, 1)))
