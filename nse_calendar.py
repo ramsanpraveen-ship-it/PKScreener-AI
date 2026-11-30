@@ -5,7 +5,8 @@ from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
 
-# Official NSE Capital Market holidays for 2026.
+# NSE/CMTR/71775 (Circular 172/2025), Capital Market holidays for 2026:
+# https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf
 NSE_HOLIDAYS_2026 = {
     date(2026, 1, 26),
     date(2026, 3, 3),
@@ -24,7 +25,8 @@ NSE_HOLIDAYS_2026 = {
     date(2026, 12, 25),
 }
 
-# Special trading session: Diwali Muhurat trading.
+# Sunday Muhurat session confirmed by NSE circular CD71962:
+# https://nsearchives.nseindia.com/content/circulars/CD71962.pdf
 NSE_SPECIAL_TRADING_DAYS_2026 = {
     date(2026, 11, 8),
 }
@@ -50,6 +52,28 @@ def is_nse_trading_day(check_date):
         return False
 
     return True
+
+
+def get_expected_nse_sessions(start_date, end_date):
+    """Return known NSE cash sessions for an inclusive date range.
+
+    This repository currently contains a sourced calendar only for 2026. Do
+    not infer historical or future sessions from weekdays when the calendar is
+    unavailable; callers should report coverage as unverified instead.
+    """
+    if start_date > end_date:
+        raise ValueError("start_date must be on or before end_date")
+    years = range(start_date.year, end_date.year + 1)
+    unsupported = [year for year in years if year != 2026]
+    if unsupported:
+        raise ValueError(f"NSE_SESSION_CALENDAR_UNAVAILABLE: no sourced calendar for {unsupported}")
+    sessions = []
+    current = start_date
+    while current <= end_date:
+        if is_nse_trading_day(current):
+            sessions.append(current)
+        current += timedelta(days=1)
+    return sessions
 
 
 def get_latest_expected_nse_session(now=None):

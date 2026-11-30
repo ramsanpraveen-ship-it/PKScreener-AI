@@ -22,6 +22,9 @@ from breakout_analyzer import analyse_breakout
 from entry_exit_analyzer import analyse_entry_exit
 
 from nse_calendar import validate_market_data_freshness
+from strategy_features import (
+    measure_breakout_features, measure_relative_strength_features, measure_vcp_features,
+)
 
 
 # ==========================================
@@ -122,6 +125,7 @@ def run_technical_analysis(
                 "core_conditions_pass": False,
                 "candidate_status": "INSUFFICIENT_HISTORY",
             },
+            "research_features": {"status": "INSUFFICIENT_HISTORY", "as_of": latest_date},
         }
 
     # --------------------------------------
@@ -220,6 +224,32 @@ def run_technical_analysis(
         breakout_analysis=breakout_result,
         symbol=symbol
     )
+
+    breakout_pivot = (breakout_result.get("pivot") or {}).get("pivot_price")
+    known_contractions = contraction_result.get("contractions", [])
+    base_start = known_contractions[-1].get("start_date") if known_contractions else None
+    research_features = {
+        "status": "MEASURED",
+        "as_of": latest_date,
+        "source": stock_df["DataSource"].iloc[-1] if "DataSource" in stock_df.columns else "Yahoo Finance auto-adjusted OHLCV",
+        "trend": {
+            "conditions_passed": trend_result.get("conditions_passed"),
+            "total_conditions": trend_result.get("total_conditions"),
+        },
+        "vcp": measure_vcp_features(
+            stock_df, known_contractions, pivot_price=breakout_pivot, as_of=latest_date,
+        ),
+        "relative_strength_features": measure_relative_strength_features(
+            stock_df["Close"], benchmark_df, symbol=symbol, as_of=latest_date,
+        ),
+        "breakout_features": measure_breakout_features(
+            stock_df, breakout_pivot, base_start_date=base_start, as_of=latest_date,
+        ),
+        "sector_classification": None,
+        "sector_unavailable_reason": "No archived dated NSE Indices classification is loaded",
+        "correlation_group": None,
+        "correlation_unavailable_reason": "No same-date return correlation snapshot is computed",
+    }
 
     print(
         "      Entry/exit status:",
@@ -329,6 +359,8 @@ def run_technical_analysis(
         "breakout_analysis": breakout_result,
 
         "entry_exit_analysis": entry_exit_result,
+
+        "research_features": research_features,
 
         "screening_summary": {
 

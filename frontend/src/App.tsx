@@ -11,6 +11,7 @@ import { api, clearApiToken, localDate, setApiToken, type Dashboard } from './ap
 import ForwardTrading from './ForwardTrading';
 import HistoricalReplay from './HistoricalReplay';
 import StrategyIntelligence from './StrategyIntelligence';
+import LiveMarket from './LiveMarket';
 
 const money = (value: number | string | null | undefined) => {
   const number = Number(value);
@@ -155,6 +156,7 @@ export default function App() {
           <Metric label="Manual positions" value={`${data.portfolio.filter(p => p.status === 'OPEN').length} / ${data.risk_config.max_open_positions}`} />
         </Box>
 
+        <LiveMarket />
         <ForwardTrading fresh={isFresh} expectedSession={freshness?.expected_session ?? null} />
         <HistoricalReplay />
         <StrategyIntelligence />

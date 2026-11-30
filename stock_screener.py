@@ -12,6 +12,9 @@ from nse_calendar import (
     get_latest_expected_nse_session,
     get_latest_data_date,
 )
+from market_regime import analyze_market_regime
+from strategy_features import score_setup_quality
+from sector_classifications import SectorClassificationService
 
 
 # ==========================================
@@ -182,6 +185,7 @@ def extract_screening_row(result):
         "relative_strength_analysis", {}
     )
     breakout = result.get("breakout_analysis", {})
+    feature_snapshot = result.get("research_features", {})
     summary = result.get("screening_summary", {})
     levels = result.get("entry_exit_analysis", {})
     entry = levels.get("entry_price")
@@ -237,6 +241,8 @@ def extract_screening_row(result):
         "breakout_confirmed":
             summary.get("breakout_confirmed"),
 
+        "research_features": feature_snapshot,
+
         "rejection_reasons":
             " | ".join(rejection_reasons),
 
@@ -249,7 +255,7 @@ def extract_screening_row(result):
 # RANKING
 # ==========================================
 
-def rank_results(results):
+def rank_results(results, sector_classifications=None, sector_manifest=None):
 
     status_priority = {
         "BREAKOUT_CONFIRMED": 0,
@@ -271,6 +277,67 @@ def rank_results(results):
 
         except (TypeError, ValueError):
             return default
+
+    rs_rows = []
+    for row in results:
+        try:
+            value = float(row.get("relative_strength"))
+            if value == value and abs(value) != float("inf"):
+                rs_rows.append((row, value))
+        except (TypeError, ValueError):
+            continue
+    for row, value in rs_rows:
+        below = sum(other < value for _candidate, other in rs_rows)
+        equal = sum(other == value for _candidate, other in rs_rows)
+        row["relative_strength_percentile"] = round(100 * (below + 0.5 * equal) / len(rs_rows), 2)
+        row["relative_strength_rank_universe_count"] = len(rs_rows)
+
+    for row in results:
+        features = row.get("research_features") or {}
+        classification = (sector_classifications or {}).get(str(row.get("symbol", "")).upper())
+        if classification:
+            features["sector_classification"] = classification.get("sector")
+            features["industry"] = classification.get("industry")
+            features["correlation_group"] = classification.get("correlation_group")
+            features["correlation_method"] = classification.get("correlation_method")
+            features["classification_as_of"] = (sector_manifest or {}).get("as_of_date")
+            features["classification_manifest_sha256"] = (sector_manifest or {}).get("normalized_sha256")
+            row["sector_classification"] = classification.get("sector")
+            row["industry"] = classification.get("industry")
+            row["correlation_group"] = classification.get("correlation_group")
+            row["correlation_method"] = classification.get("correlation_method")
+            row["classification_as_of"] = (sector_manifest or {}).get("as_of_date")
+            row["classification_manifest_sha256"] = (sector_manifest or {}).get("normalized_sha256")
+        else:
+            features["sector_classification"] = None
+            features["sector_unavailable_reason"] = "No current NSE Indices classification snapshot covers this symbol"
+            features["correlation_group"] = None
+            features["correlation_unavailable_reason"] = "No empirical correlation group is available"
+            row["sector_classification"] = None
+            row["industry"] = None
+            row["correlation_group"] = None
+            row["correlation_method"] = None
+            row["classification_as_of"] = None
+            row["classification_manifest_sha256"] = None
+        quality = score_setup_quality(
+            features.get("trend", {}), features.get("vcp", {}),
+            row.get("relative_strength_percentile"), features.get("breakout_features", {}),
+        )
+        row["setup_quality_score"] = quality["score"]
+        row["setup_quality_status"] = quality["status"]
+        row["setup_quality_components"] = quality["components"]
+        row["setup_quality_missing_measurements"] = quality["missing_measurements"]
+        row["feature_snapshot_json"] = json.dumps({
+            "schema_version": 1,
+            "strategy_version": "baseline_v1",
+            "research_feature_version": "setup_quality_v1",
+            "as_of": row.get("analysis_date"),
+            "market_regime": row.get("market_regime"),
+            "relative_strength_percentile": row.get("relative_strength_percentile"),
+            "relative_strength_rank_universe_count": row.get("relative_strength_rank_universe_count"),
+            "research_features": features,
+            "quality_score": quality,
+        }, sort_keys=True, separators=(",", ":"), default=str)
 
     results.sort(
         key=lambda row: (
@@ -335,6 +402,20 @@ def save_results(results):
         "vcp_sequence_pass",
         "breakout_status",
         "breakout_confirmed",
+        "market_regime",
+        "relative_strength_percentile",
+        "relative_strength_rank_universe_count",
+        "setup_quality_score",
+        "setup_quality_status",
+        "setup_quality_components",
+        "setup_quality_missing_measurements",
+        "sector_classification",
+        "industry",
+        "correlation_group",
+        "correlation_method",
+        "classification_as_of",
+        "classification_manifest_sha256",
+        "feature_snapshot_json",
         "rejection_reasons",
         "error",
     ]
@@ -428,6 +509,16 @@ def save_scan_metadata(all_file, candidate_file, expected_date,
         "has_analysis_errors": has_errors,
         "results_file": all_file.name,
         "candidates_file": candidate_file.name,
+        "strategy_version": "baseline_v1",
+        "feature_snapshot_version": "setup_quality_v1",
+        "market_regime": next((row.get("market_regime") for row in results if row.get("market_regime")), None),
+        "market_regime_as_of": next((row.get("market_regime_as_of") for row in results if row.get("market_regime_as_of")), None),
+        "market_breadth_available": False,
+        "rs_rank_universe_count": max((int(row.get("relative_strength_rank_universe_count") or 0) for row in results), default=0),
+        "sector_classification_as_of_retrieval": next((row.get("classification_as_of") for row in results if row.get("classification_as_of")), None),
+        "sector_classification_manifest_sha256": next((row.get("classification_manifest_sha256") for row in results if row.get("classification_manifest_sha256")), None),
+        "sector_classification_scope": "current snapshot only; not used for historical replay",
+        "correlation_method": "NSE Indices industry proxy only; empirical correlation unavailable",
     }
     temporary_file = metadata_file.with_suffix(".json.tmp")
     temporary_file.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
@@ -506,6 +597,8 @@ def run_stock_screener(
     print(
         f"Nifty benchmark loaded: {len(benchmark_df)} candles"
     )
+    regime = analyze_market_regime(benchmark_df, [], {}, as_of=expected_date)
+    sector_classifications, sector_manifest = SectorClassificationService().load_latest()
 
     results = []
 
@@ -527,6 +620,10 @@ def run_stock_screener(
             row = extract_screening_row(
                 technical_result
             )
+            row["market_regime"] = regime["classification"]
+            row["market_regime_as_of"] = regime["as_of"]
+            row["market_regime_source"] = regime["benchmark"]
+            row["market_breadth_available"] = False
 
             results.append(row)
 
@@ -559,6 +656,11 @@ def run_stock_screener(
                 "vcp_sequence_pass": None,
                 "breakout_status": "ERROR",
                 "breakout_confirmed": False,
+                "market_regime": regime["classification"],
+                "market_regime_as_of": regime["as_of"],
+                "market_regime_source": regime["benchmark"],
+                "market_breadth_available": False,
+                "research_features": {},
                 "rejection_reasons":
                     f"Analysis error: {error}",
                 "error": str(error),
@@ -566,7 +668,7 @@ def run_stock_screener(
             })
 
     # Rank results.
-    results = rank_results(results)
+    results = rank_results(results, sector_classifications, sector_manifest)
 
     # Save output files.
     all_file, candidate_file = save_results(results)

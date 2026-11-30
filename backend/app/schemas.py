@@ -1,5 +1,5 @@
 from datetime import date
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -42,3 +42,14 @@ class PaperTradeCloseRequest(BaseModel):
 
 class TelegramAlertRequest(BaseModel):
     manual_confirmation: bool
+
+
+class KiteHistoricalRequest(BaseModel):
+    symbol: str = Field(min_length=1, max_length=32)
+    interval: Literal["day", "minute", "3minute", "5minute", "10minute", "15minute", "30minute", "60minute"] = "day"
+    start_date: date
+    end_date: date
+
+
+class KiteStreamRequest(BaseModel):
+    symbols: list[str] = Field(min_length=1, max_length=3000)

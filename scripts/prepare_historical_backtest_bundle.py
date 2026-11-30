@@ -19,6 +19,8 @@ import pandas as pd
 import requests
 import yfinance as yf
 
+from nifty500_membership import NIFTY500_EVENTS, membership_on_as_of
+
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = ROOT / "data" / "backtest"
@@ -46,17 +48,10 @@ NIFTY_REPORTS_URL = "https://www.niftyindices.com/reports/historical-data"
 
 # These are the 27 EQ exclusions and 23 EQ inclusions in the official Sep 2026
 # Nifty 500 review. Four other inclusions in that notice are REIT units (RR).
-SEPTEMBER_EXCLUDED = set("""
-3MINDIA ABFRL ABLBL BAYERCROP BIKAJI BLUEDART BLUEJET BBTC MAPMYINDIA
-CHALET DCMSHRIRAM ERIS GODIGIT INDGN JSWDULUX JUBLPHARMA LATENTVIEW
-THELEELA NEWGEN NIVABUPA PFIZER SAPPHIRE SAREGAMA SBFC SONATSOFTW
-SPLPETRO TRAVELFOOD
-""".split())
-SEPTEMBER_INCLUDED_EQ = set("""
-AETHER AVANTIFEED AZAD BHARATCOAL BBOX CMPDI CLEANMAX CUPID FRACTAL
-INOXINDIA KIRLOSBROS KSB MTARTECH PRIVISCL RUBICON SANSERA SHRIPISTON
-STLTECH TDPOWERSYS THANGAMAYL VAML VISL VOGL VEDPOWER
-""".split())
+SEPTEMBER_EXCLUDED = {row["symbol"] for row in NIFTY500_EVENTS
+                      if row["effective_date"] == "2026-09-30" and row["action"] == "EXCLUDE"}
+SEPTEMBER_INCLUDED_EQ = {row["symbol"] for row in NIFTY500_EVENTS
+                          if row["effective_date"] == "2026-09-30" and row["action"] == "INCLUDE"}
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/126 Safari/537.36",
@@ -86,14 +81,7 @@ def _download_current_index_symbols() -> set[str]:
 
 
 def _index_members_on(day: pd.Timestamp, current: set[str]) -> set[str]:
-    members = set(current)
-    if day < pd.Timestamp("2026-09-30"):
-        members.difference_update(SEPTEMBER_INCLUDED_EQ)
-        members.update(SEPTEMBER_EXCLUDED)
-    if day < pd.Timestamp("2026-07-17"):
-        members.discard("PFOCUS")
-        members.add("JBCHEPHARM")
-    return members
+    return membership_on_as_of(current, NIFTY500_EVENTS, day.date())
 
 
 def _membership_history(current: set[str], reports: dict[pd.Timestamp, pd.DataFrame], dates) -> pd.DataFrame:

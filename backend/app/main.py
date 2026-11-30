@@ -9,12 +9,12 @@ import secrets
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.responses import JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse
 from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from nse_calendar import get_latest_expected_nse_session
+from nse_calendar import IST, get_expected_nse_sessions, get_latest_expected_nse_session
 from risk_manager import (
     TOTAL_CAPITAL,
     MAX_DEPLOYMENT,
@@ -27,16 +27,32 @@ from .db import SessionLocal, get_db, initialize_database
 from .models import PaperTrade, PortfolioPosition, WatchlistItem
 from .scan_service import load_latest_scan
 from .schemas import (
-    ManualCloseRequest, ManualPositionRequest, PaperTradeCloseRequest,
-    PaperTradeRequest, TelegramAlertRequest, WatchlistRequest,
+    KiteHistoricalRequest, KiteStreamRequest, ManualCloseRequest, ManualPositionRequest,
+    PaperTradeCloseRequest, PaperTradeRequest, TelegramAlertRequest,
+    WatchlistRequest,
 )
 from paper_trading import summarize_paper_trades, validate_paper_entry
 from telegram_alerts import send_telegram_alert, telegram_configured
-from forward_paper import get_forward_book, get_mode, set_mode, approve_signal
+from forward_paper import (
+    get_forward_book, get_mode, set_mode, approve_signal,
+    get_risk_profile, set_risk_profile,
+)
+from kite_market_data import KiteMarketDataError, begin_login as begin_kite_login
+from kite_market_data import exchange_request_token, get_live_quotes
+from kite_data_provider import (
+    HistoricalDataService, InstrumentMasterService, KiteDataProvider,
+    MarketDataQualityService, MarketDataRepository,
+)
+from kite_live_stream import kite_live_stream
+from sector_classifications import SectorClassificationError, SectorClassificationService
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SYMBOL_PATTERN = re.compile(r"^[A-Z0-9&._-]{1,32}$")
+KITE_MAX_HISTORY_DAYS = {
+    "day": 3650, "60minute": 90, "30minute": 60, "15minute": 30,
+    "10minute": 30, "5minute": 14, "3minute": 7, "minute": 3,
+}
 
 
 @asynccontextmanager
@@ -48,6 +64,7 @@ async def lifespan(app):
         # Keep read-only scanner status available while the local database is configured.
         app.state.database_initialized = False
     yield
+    kite_live_stream.stop()
 
 
 app = FastAPI(
@@ -72,7 +89,7 @@ async def require_local_api_token(request, call_next):
     client_host = request.client.host if request.client else ""
     if client_host not in {"127.0.0.1", "::1", "localhost"}:
         return JSONResponse({"detail": "Local API access only"}, status_code=403)
-    if request.url.path == "/api/health":
+    if request.url.path in {"/api/health", "/api/kite/callback"}:
         return await call_next(request)
     configured = os.environ.get("PKSCREENER_API_TOKEN", "")
     supplied = request.headers.get("Authorization", "")
@@ -273,6 +290,342 @@ def dashboard():
     }
 
 
+@app.get("/api/live-market")
+def live_market(force: bool = False):
+    """Return Kite live quotes for the local Nifty 500 universe."""
+    universe_path = PROJECT_ROOT / "data" / "nifty500_symbols.csv"
+    try:
+        with universe_path.open(newline="", encoding="utf-8") as source:
+            reader = csv.DictReader(source)
+            symbols = list(dict.fromkeys(
+                str(row.get("Symbol", "")).strip().upper()
+                for row in reader
+                if SYMBOL_PATTERN.fullmatch(str(row.get("Symbol", "")).strip().upper())
+            ))
+    except OSError:
+        symbols = []
+    if not symbols:
+        return {
+            "available": False,
+            "status": "UNIVERSE_NOT_AVAILABLE",
+            "message": "The local Nifty 500 symbol file is missing or empty.",
+            "quotes": [],
+            "live_orders_enabled": False,
+        }
+    try:
+        result = get_live_quotes(symbols, force_refresh=force)
+    except KiteMarketDataError as error:
+        return {
+            "available": False,
+            "status": error.status,
+            "message": str(error),
+            "quotes": [],
+            "live_orders_enabled": False,
+        }
+    result["universe_label"] = "Nifty 500"
+    return result
+
+
+@app.get("/api/kite/health")
+def kite_health():
+    """Return local Kite configuration and archive health without contacting Kite."""
+    provider = KiteDataProvider()
+    instrument_dir = PROJECT_ROOT / "data" / "kite_market_data" / "instruments"
+    snapshots = sorted(instrument_dir.glob("kite_nse_instruments_*.csv")) if instrument_dir.is_dir() else []
+    latest_snapshot = snapshots[-1] if snapshots else None
+    try:
+        sector_records, sector_manifest = SectorClassificationService().load_latest()
+        sector_status = sector_manifest.get("status", "AVAILABLE") if sector_manifest else "NOT_ARCHIVED"
+    except SectorClassificationError:
+        sector_records, sector_manifest = {}, None
+        sector_status = "ARCHIVE_INVALID"
+    return {
+        **provider.get_provider_health(),
+        "instrument_snapshot_count": len(snapshots),
+        "latest_instrument_snapshot": latest_snapshot.name if latest_snapshot else None,
+        "historical_archive_available": (PROJECT_ROOT / "data" / "kite_market_data" / "history").is_dir(),
+        "stream": kite_live_stream.status(),
+        "sector_classification_status": sector_status,
+        "sector_classification_count": len(sector_records),
+        "sector_classification_as_of": sector_manifest.get("as_of_date") if sector_manifest else None,
+        "sector_classification_manifest": sector_manifest.get("normalized_sha256") if sector_manifest else None,
+        "sector_correlation_method": "industry_proxy_not_empirical_correlation",
+        "live_orders_enabled": False,
+    }
+
+
+@app.post("/api/kite/classifications/refresh")
+def refresh_kite_classifications():
+    """Archive the official current NSE Indices Nifty 500 sector file."""
+    try:
+        path, manifest_path = SectorClassificationService().refresh()
+        _records, manifest = SectorClassificationService().load_latest()
+    except SectorClassificationError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    return {
+        "status": "ARCHIVED_CURRENT_CLASSIFICATION",
+        "snapshot": path.name,
+        "manifest": manifest_path.name,
+        "symbol_count": manifest["nse_eq_symbol_count"],
+        "as_of_date": manifest["as_of_date"],
+        "historical_backtest_eligible": False,
+        "correlation_method": manifest["correlation_scope"],
+        "live_orders_enabled": False,
+    }
+
+
+@app.get("/api/kite/stream")
+def kite_stream_status():
+    """Return WebSocket state and freshness without exposing credentials."""
+    return kite_live_stream.status()
+
+
+@app.get("/api/kite/stream/observations")
+def kite_stream_observations():
+    """Expose current forming bars and quote observations for monitoring only."""
+    return {"current_minute_bars": kite_live_stream.current_minute_bars(),
+            "latest_quotes": kite_live_stream.latest_quotes(), "canonical_strategy_input": False}
+
+
+@app.get("/api/forward-paper/live-monitor")
+def forward_paper_live_monitor():
+    """Compare fresh read-only Kite quotes with open paper risk levels."""
+    book = get_forward_book()
+    quotes = {row["symbol"]: row for row in kite_live_stream.latest_quotes()}
+    positions = []
+    for trade in book["trades"]:
+        if trade.get("status") != "OPEN":
+            continue
+        quote = quotes.get(trade["symbol"])
+        price = quote.get("last_price") if quote and quote.get("fresh") else None
+        state = "NO_FRESH_QUOTE"
+        if price is not None:
+            if price <= float(trade["stop_loss"]):
+                state = "AT_OR_BELOW_STOP"
+            elif price >= float(trade["target_price"]):
+                state = "AT_OR_ABOVE_TARGET"
+            else:
+                state = "BETWEEN_LEVELS"
+        positions.append({
+            "symbol": trade["symbol"], "quantity": trade["quantity"],
+            "entry_price": trade["entry_price"], "stop_loss": trade["stop_loss"],
+            "target_price": trade["target_price"], "last_price": price,
+            "quote_age_seconds": quote.get("age_seconds") if quote else None,
+            "state": state,
+        })
+    return {"positions": positions, "quote_state": kite_live_stream.status()["state"],
+            "read_only": True, "thresholds_are_alerts_not_fills": True,
+            "live_orders_enabled": False}
+
+
+@app.post("/api/kite/stream/start")
+def start_kite_stream(body: KiteStreamRequest):
+    """Subscribe only to NSE cash EQ symbols in the latest archived master."""
+    symbols = list(dict.fromkeys(_clean_symbol(value) for value in body.symbols))
+    instrument_dir = PROJECT_ROOT / "data" / "kite_market_data" / "instruments"
+    snapshots = sorted(instrument_dir.glob("kite_nse_instruments_*.csv")) if instrument_dir.is_dir() else []
+    if not snapshots:
+        raise HTTPException(status_code=409, detail="Refresh the Kite NSE instrument master before starting a stream")
+    try:
+        with snapshots[-1].open("r", newline="", encoding="utf-8") as source:
+            rows = csv.DictReader(source)
+            token_by_symbol = {
+                str(row.get("tradingsymbol", "")).strip().upper(): int(row["instrument_token"])
+                for row in rows
+                if row.get("exchange") == "NSE" and row.get("segment") == "NSE"
+                and row.get("instrument_type") == "EQ" and row.get("instrument_token", "").isdigit()
+            }
+        missing = [symbol for symbol in symbols if symbol not in token_by_symbol]
+        if missing:
+            raise HTTPException(status_code=422, detail=f"Symbols are not current NSE EQ instruments: {', '.join(missing[:10])}")
+        return kite_live_stream.start({symbol: token_by_symbol[symbol] for symbol in symbols})
+    except KiteMarketDataError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except (OSError, ValueError) as error:
+        raise HTTPException(status_code=503, detail="Could not read the archived Kite instrument master") from error
+
+
+@app.post("/api/kite/stream/stop")
+def stop_kite_stream():
+    return kite_live_stream.stop()
+
+
+@app.post("/api/kite/instruments/refresh")
+def refresh_kite_instruments():
+    """Download and archive the current NSE master; it is not historical membership."""
+    provider = KiteDataProvider()
+    try:
+        frame = provider.get_instruments()
+        path = InstrumentMasterService(provider).refresh(instruments=frame)
+    except KiteMarketDataError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    return {
+        "status": "ARCHIVED_CURRENT_MASTER",
+        "snapshot": path.name,
+        "instrument_count": len(frame),
+        "business_key": ["exchange", "tradingsymbol"],
+        "historical_universe_coverage": False,
+        "live_orders_enabled": False,
+    }
+
+
+@app.post("/api/kite/historical")
+def ingest_kite_history(body: KiteHistoricalRequest):
+    """Fetch and persist read-only NSE cash-equity candles for a bounded date range."""
+    symbol = _clean_symbol(body.symbol)
+    if body.end_date < body.start_date:
+        raise HTTPException(status_code=422, detail="end_date must be on or after start_date")
+    requested_days = (body.end_date - body.start_date).days + 1
+    max_days = KITE_MAX_HISTORY_DAYS[body.interval]
+    if requested_days > max_days:
+        raise HTTPException(status_code=422, detail=f"{body.interval} history is limited to {max_days} calendar days per request")
+
+    provider = KiteDataProvider()
+    repository = MarketDataRepository()
+    try:
+        existing = repository.load(symbol, body.interval)
+        candles = HistoricalDataService(provider).get_candles(
+            symbol, body.interval, body.start_date, body.end_date, existing=existing
+        )
+        if body.interval == "day" and not candles.empty:
+            local_index = candles.index.tz_convert(IST)
+            if local_index.max().date() >= datetime.now(IST).date():
+                try:
+                    last_completed = get_latest_expected_nse_session()
+                except ValueError as error:
+                    raise HTTPException(status_code=503, detail=str(error)) from error
+                candles = candles.loc[local_index.date <= last_completed].copy()
+        if candles.empty:
+            raise HTTPException(status_code=404, detail="Kite returned no candles for this symbol and date range")
+        expected_sessions = None
+        calendar_reason = None
+        try:
+            latest_completed = get_latest_expected_nse_session()
+        except ValueError as error:
+            latest_completed = None
+            calendar_reason = str(error)
+        quality_end = min(body.end_date, latest_completed) if latest_completed and body.start_date <= latest_completed else None
+        if quality_end is None and calendar_reason is None:
+            calendar_reason = "Requested range is after the latest completed NSE session."
+        elif quality_end is not None:
+            try:
+                expected_sessions = get_expected_nse_sessions(body.start_date, quality_end)
+            except ValueError as error:
+                calendar_reason = str(error)
+        quality = MarketDataQualityService().validate(
+            symbol, candles, expected_sessions=expected_sessions,
+            interval=body.interval, calendar_unavailable_reason=calendar_reason,
+        )
+        data_path, raw_path, manifest_path = repository.save(symbol, body.interval, candles)
+    except KiteMarketDataError as error:
+        status_code = 404 if error.status == "INSTRUMENT_NOT_FOUND" else 503
+        raise HTTPException(status_code=status_code, detail=str(error)) from error
+    except (OSError, ValueError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+    india_index = candles.index.tz_convert("Asia/Kolkata")
+    rows = []
+    for timestamp, row in candles.iterrows():
+        rows.append({
+            "timestamp": timestamp.isoformat(),
+            "open": float(row["Open"]), "high": float(row["High"]),
+            "low": float(row["Low"]), "close": float(row["Close"]),
+            "volume": int(row["Volume"]),
+        })
+    return {
+        "status": "INGESTED",
+        "symbol": symbol,
+        "exchange": "NSE",
+        "interval": body.interval,
+        "start_date": india_index.min().date().isoformat(),
+        "end_date": india_index.max().date().isoformat(),
+        "candle_count": len(rows),
+        "candles": rows,
+        "source": "kite_connect",
+        "adjustment_status": candles.attrs.get("adjustment_status", "unadjusted_provider_data"),
+        "session_coverage_verified": quality["session_coverage_verified"],
+        "missing_sessions": quality["missing_sessions"],
+        "unexpected_sessions": quality["unexpected_sessions"],
+        "coverage_method": quality["coverage_method"],
+        "calendar_unavailable_reason": quality["calendar_unavailable_reason"],
+        "duplicate_rows": quality["duplicate_rows"],
+        "zero_volume_rows": quality["zero_volume_rows"],
+        "price_discontinuities_20pct": quality["price_discontinuities_20pct"],
+        "volume_spikes_over_10x_prior_median": quality["volume_spikes_over_10x_prior_median"],
+        "corporate_actions_status": quality["corporate_actions_status"],
+        "backtest_eligible": False,
+        "normalized_archive": data_path.name,
+        "raw_archive": raw_path.name,
+        "manifest": manifest_path.name,
+        "live_orders_enabled": False,
+    }
+
+
+@app.get("/api/kite/quality")
+def kite_data_quality(symbol: str, interval: str = "day"):
+    """Assess archived candles without implying corporate-action completeness."""
+    symbol = _clean_symbol(symbol)
+    if interval not in {"day", "minute", "3minute", "5minute", "10minute", "15minute", "30minute", "60minute"}:
+        raise HTTPException(status_code=422, detail="Unsupported Kite candle interval")
+    repository = MarketDataRepository()
+    try:
+        candles = repository.load(symbol, interval)
+        if candles is None:
+            raise HTTPException(status_code=404, detail="No archived Kite candles found")
+        local_index = candles.index.tz_convert(IST)
+        first = local_index.min().date()
+        last = local_index.max().date()
+        expected_sessions = None
+        calendar_reason = None
+        try:
+            latest_completed = get_latest_expected_nse_session()
+            covered_end = min(last, latest_completed)
+            if first <= covered_end:
+                expected_sessions = get_expected_nse_sessions(first, covered_end)
+            else:
+                calendar_reason = "No archived sessions fall on or before the latest completed NSE session."
+        except ValueError as error:
+            calendar_reason = str(error)
+        report = MarketDataQualityService().validate(
+            symbol, candles, expected_sessions=expected_sessions,
+            interval=interval, calendar_unavailable_reason=calendar_reason,
+        )
+        manifest = repository.load_latest_manifest(symbol, interval)
+    except KiteMarketDataError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return {**report, "manifest": manifest, "backtest_eligible": False, "live_orders_enabled": False}
+
+
+@app.get("/api/kite/connect")
+def kite_connect():
+    """Return the Kite login URL; credentials and token exchange remain server-side."""
+    try:
+        return begin_kite_login()
+    except KiteMarketDataError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+@app.get("/api/kite/callback", response_class=HTMLResponse)
+def kite_callback(request_token: str = "", state: str = "", status: str = ""):
+    """Loopback-only OAuth callback; login state is single-use and short-lived."""
+    success = False
+    message = "Kite login failed. Close this window and try Connect Kite again."
+    if status == "success" and request_token and state:
+        try:
+            exchange_request_token(request_token, state)
+            success = True
+            message = "Kite is connected for today's read-only live quotes."
+        except KiteMarketDataError as error:
+            message = str(error)
+    event_success = "true" if success else "false"
+    safe_message = message.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return HTMLResponse(
+        "<!doctype html><html><head><meta charset='utf-8'><title>Kite connection</title></head>"
+        f"<body><p>{safe_message}</p><script>if(window.opener){{window.opener.postMessage("
+        f"{{type:'kite-auth-complete',success:{event_success}}},'*');window.close();}}</script></body></html>"
+    )
+
+
 @app.get("/api/watchlist")
 def get_watchlist(db: Session = Depends(get_db)):
     return [
@@ -370,7 +723,18 @@ def close_manual_position(position_id: int, body: ManualCloseRequest, db: Sessio
 def get_forward_paper():
     book = get_forward_book()
     book["summary"]["mode"] = get_mode()
+    book["summary"]["risk_profile"] = get_risk_profile()
     return book
+
+
+@app.put("/api/forward-paper/risk-profile")
+def update_forward_paper_risk_profile(body: dict):
+    try:
+        profile = set_risk_profile(str(body.get("risk_profile", "")))
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return {"risk_profile": profile, "live_orders_enabled": False,
+            "manual_approval_required": profile == "adaptive_risk_v1"}
 
 
 @app.put("/api/forward-paper/mode")

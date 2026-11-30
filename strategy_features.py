@@ -207,6 +207,7 @@ def measure_breakout_features(bars, pivot_price, base_start_date=None, sector_co
     overhead = overhead.loc[overhead > close]
     resistance = float(overhead.min()) if len(overhead) else None
     traded_value = float((frame["Close"].tail(20) * frame["Volume"].tail(20)).mean()) if len(frame) >= 20 else None
+    average_volume = float(frame["Volume"].tail(20).mean()) if len(frame) >= 20 else None
     duration = None
     if base_start_date is not None:
         start = pd.Timestamp(base_start_date).tz_localize(None).normalize()
@@ -224,9 +225,86 @@ def measure_breakout_features(bars, pivot_price, base_start_date=None, sector_co
         "nearest_overhead_resistance": round(resistance, 4) if resistance is not None else None,
         "overhead_resistance_distance_pct": round((resistance / close - 1) * 100, 4) if resistance else None,
         "average_traded_value_20d": round(traded_value, 2) if traded_value is not None else None,
+        "average_daily_volume_20d": round(average_volume, 2) if average_volume is not None else None,
         "sector_confirmation": sector_confirmed,
         "sector_unavailable_reason": None if sector_confirmed is not None else "No dated historical sector classification/series provided",
         "measurements_only": True,
+    }
+
+
+def score_setup_quality(trend, vcp, relative_strength_percentile, breakout):
+    """Build a feature-level 0–100 descriptive score; this is not a win probability.
+
+    Missing required measurements make the score unavailable instead of earning
+    a pass. The weights are an initial research definition and are not tuned.
+    """
+    required = {
+        "trend_conditions_passed": trend.get("conditions_passed"),
+        "trend_total_conditions": trend.get("total_conditions"),
+        "vcp_depths_strictly_decreasing": vcp.get("depths_strictly_decreasing"),
+        "vcp_higher_lows": vcp.get("higher_lows"),
+        "vcp_atr_ratio": vcp.get("newest_to_oldest_contraction_atr_ratio"),
+        "vcp_average_volume_ratio": vcp.get("average_contraction_volume_ratio"),
+        "vcp_base_duration_sessions": vcp.get("base_duration_sessions"),
+        "relative_strength_percentile": relative_strength_percentile,
+        "breakout_relative_volume": breakout.get("relative_volume_20d"),
+        "breakout_close_position": breakout.get("breakout_close_position"),
+        "breakout_extension_pct": breakout.get("extension_from_pivot_pct"),
+        "overhead_resistance_distance_pct": breakout.get("overhead_resistance_distance_pct"),
+        "average_traded_value_20d": breakout.get("average_traded_value_20d"),
+    }
+    missing = [key for key, value in required.items() if value is None]
+    if missing:
+        return {"score": None, "status": "INCOMPLETE", "missing_measurements": missing,
+                "components": {}, "version": "setup_quality_v1", "is_probability": False}
+    try:
+        trend_passed = float(required["trend_conditions_passed"])
+        trend_total = float(required["trend_total_conditions"])
+        rs_pct = float(required["relative_strength_percentile"])
+        atr_ratio = float(required["vcp_atr_ratio"])
+        volume_ratio = float(required["vcp_average_volume_ratio"])
+        duration = float(required["vcp_base_duration_sessions"])
+        rel_volume = float(required["breakout_relative_volume"])
+        close_position = float(required["breakout_close_position"])
+        extension = float(required["breakout_extension_pct"])
+        resistance = float(required["overhead_resistance_distance_pct"])
+        traded_value = float(required["average_traded_value_20d"])
+        values = (trend_passed, trend_total, rs_pct, atr_ratio, volume_ratio, duration,
+                  rel_volume, close_position, extension, resistance, traded_value)
+        if (any(not pd.notna(value) for value in values) or trend_total <= 0
+                or trend_passed < 0 or trend_passed > trend_total or not 0 <= rs_pct <= 100
+                or atr_ratio <= 0 or volume_ratio < 0 or duration < 0 or rel_volume < 0
+                or not 0 <= close_position <= 1 or traded_value < 0):
+            raise ValueError
+    except (TypeError, ValueError):
+        return {"score": None, "status": "INVALID", "missing_measurements": [],
+                "components": {}, "version": "setup_quality_v1", "is_probability": False}
+
+    trend_points = max(0.0, min(20.0, 20 * trend_passed / trend_total))
+    vcp_points = (
+        (8 if required["vcp_depths_strictly_decreasing"] is True else 0)
+        + (5 if required["vcp_higher_lows"] is True else 0)
+        + (5 if atr_ratio < 1 else (3 if atr_ratio <= 1.1 else 0))
+        + (4 if volume_ratio <= 0.7 else (2 if volume_ratio <= 0.9 else 0))
+        + (3 if 40 <= duration <= 150 else (1 if duration >= 20 else 0))
+    )
+    rs_points = 20 * rs_pct / 100
+    breakout_points = (
+        (6 if rel_volume >= 2 else (5 if rel_volume >= 1.5 else (3 if rel_volume >= 1.2 else 0)))
+        + (5 if close_position >= 0.8 else (4 if close_position >= 0.7 else (2 if close_position >= 0.6 else 0)))
+        + (8 if 0 <= extension <= 2 else (6 if 2 < extension <= 3 else (3 if 3 < extension <= 5 else 0)))
+        + (4 if resistance >= 5 else (2 if resistance >= 2 else 0))
+        + (7 if traded_value >= 500_000_000 else (5 if traded_value >= 100_000_000 else (3 if traded_value >= 50_000_000 else 0)))
+    )
+    raw = trend_points + vcp_points + rs_points + breakout_points
+    score = round(100 * raw / 95, 2)
+    return {
+        "score": score, "status": "COMPLETE", "missing_measurements": [],
+        "components": {
+            "trend_20": round(trend_points, 2), "vcp_25": round(vcp_points, 2),
+            "relative_strength_20": round(rs_points, 2), "breakout_and_liquidity_30": round(breakout_points, 2),
+        },
+        "maximum_raw_points": 95, "version": "setup_quality_v1", "is_probability": False,
     }
 
 

@@ -27,6 +27,17 @@ analysis.
 - A read-only strategy-intelligence panel with non-gating VCP, relative-strength,
   breakout, market-regime, MFE/MAE, and failure-tag diagnostics for the saved
   baseline sample.
+- An optional read-only Kite Connect live-quote panel for the local Nifty 500
+  universe; it surfaces live movers but does not alter the historical strategy
+  scan, EOD signals, or paper-trade execution.
+- A read-only Kite WebSocket monitor for selected current NSE EQ symbols, with
+  reconnect/freshness status and a local quote-observation audit trail.
+- An independent `adaptive_risk_v1` planner with persisted risk tiers, cost and
+  gap stress estimates, portfolio constraints, and actual-fill rechecks. It
+  remains out of scanner and backtest flows until input coverage is complete.
+- A protected local Kite Connect history workflow with raw/normalized archives,
+  SHA-256 provenance manifests, calendar/data-quality diagnostics, and explicit
+  unadjusted/corporate-action status; these records are not backtest eligible.
 
 ## Risk and execution boundaries
 

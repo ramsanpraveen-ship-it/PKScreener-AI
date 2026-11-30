@@ -1,17 +1,17 @@
 # PKScreener-AI phase status
 
-Updated 27 November 2026 (IST, 21:38). This is a local NSE cash-equity research and decision-support project. Python owns calculations and risk rules; the local language model only explains them. No F&O, leverage, paid API, or automated order placement is enabled.
+Updated 30 November 2026 (IST). This is a local NSE cash-equity research and decision-support project. Python owns calculations and risk rules; the local language model only explains them. No F&O, leverage, paid API, or automated order placement is enabled.
 
 | Phase | Status | Evidence / remaining work |
 | --- | --- | --- |
 | 1. Market data and universe | Built | The inspected universe contains 496 raw symbols and 461 qualified symbols. |
 | 2. Technical analysis | Built | Swing, VCP, trend, relative strength, breakout, and entry/exit modules are implemented. |
-| 3. Risk management | Improved; more limits pending | ₹100,000 capital, ₹60,000 deployment limit, ₹500 max risk per trade, ₹1,500 aggregate open risk, ₹20,000 max allocation per position, maximum three positions, and 2–20 session holding guide. Daily/weekly loss, drawdown, sector, and order-rate limits remain absent. |
+| 3. Risk management | Fixed baseline active by default; adaptive profile integrated into forward paper | `adaptive_risk_v1` consumes as-of scan feature snapshots and the current official Nifty 500 industry map, journals config/hash/tier/budget/features, requires manual approval, and rechecks cost-adjusted actual fill plus portfolio caps. Missing classification/correlation inputs reject plans. Correlation is an industry proxy, not measured return correlation. Independent walk-forward comparison and daily/weekly loss, drawdown, and order-rate limits remain open. |
 | 4. Reliable full-universe screener | Live validation passed | Completed-session guard, bounded retries/backoff, OHLCV validation, one benchmark download per scan, recent-window Yahoo retry, safe completed-session cache, and official NSE bhavcopy fallback. Full 461-symbol scan passed freshness for 27 Nov 2026 with zero analysis errors. Seven newer listings were explicitly excluded for fewer than 253 aligned sessions. |
 | 5. Historical backtest | Six-month exploratory replay completed; five-year remains pending | Built a dated 524-symbol EQ bundle and ran 26 May–26 Nov 2026: 12 trades, +1.31% net, 58.3% wins, 2.69 profit factor, −1.13% max drawdown. Nifty 50 TRI returned +9.04%. Evidence is low confidence (95% Wilson win-rate interval 31.95%–80.67%). This does not satisfy the five-year validation phase. |
 | 6. Local AI analyst | Implemented | Ollama/Qwen explanations are guarded by deterministic Python results; malformed AI values are replaced or rejected. |
 | 7. Dashboard and alerts | Implemented; local authorization added | Dashboard renders freshness, forward paper book/history, and the read-only historical replay metrics/trade ledger. API access requires a local token and loopback peer. PostgreSQL is currently unavailable, so the separate manual watchlist/portfolio panel is disabled. The paper book uses SQLite. Telegram is unconfigured; real orders are disabled. |
-| 8. Paper trading | Forward simulator and dashboard implemented; month-long evaluation pending | Daily fresh scans feed an idempotent local paper journal with three paper modes, next-session entries, automated exits, cost-aware scorecard, and history. The LaunchAgent is installed for weekdays at 17:30 IST. One fresh session is recorded (27 Nov); it produced zero eligible trades. Accumulate at least one month of completed sessions. Kite orders remain disabled. |
+| 8. Paper trading | Forward simulator, adaptive profile, dividend accounting, and dashboard implemented; evaluation pending | Daily fresh scans feed an idempotent local journal with fixed/adaptive risk profiles, next-session entries, automated exits, saved risk/feature provenance, cost-aware scorecard, and history. Sourced ex-date actions can be imported and are credited only to prior-close holders. No action history is currently imported; completeness remains unverified. Adaptive plans require manual approval and actual-fill risk rechecks. The LaunchAgent is installed for weekdays at 17:30 IST. One previously recorded fresh session (27 Nov) produced zero eligible trades; accumulate at least one month of completed sessions. Kite orders remain disabled. |
 
 ## Latest full-universe run
 
@@ -47,7 +47,8 @@ Artifacts:
 
 - Yahoo Finance remains the primary free source. It can omit or delay bars, so it is not treated as authoritative.
 - Official NSE daily security bhavcopy is the fallback for completed daily EQ bars. It does not provide a free live intraday feed. Scans are therefore completed-session research scans, not live quotes.
-- Zerodha Kite Connect's market-data access is paid; it was not installed, authorized, or used because the project scope is free/local.
+- Zerodha Kite Connect market-data access is paid. Read-only OAuth, current instrument snapshots, bounded historical ingestion, quality reporting, and dashboard controls are now implemented, but no Kite credentials or session were configured during this increment and no Kite market-data request was made. Yahoo/NSE remain the existing scanner sources; Kite candles are unadjusted, unverified research data and do not feed the baseline or paper book.
+- A read-only Kite WebSocket monitor is implemented for explicitly selected current NSE EQ symbols. It enforces the documented per-connection cap, reconnects/resubscribes through Zerodha's client, tracks stale ticks, saves quote observations, and now produces separate tick-observed one-minute bars plus fresh-quote open-paper threshold alerts. These do not affect strategy signals, paper accounting, or daily history.
 - The 16:00 IST daily publication cutoff is a heuristic. The expected-session calendar must be updated and checked against NSE's official holiday/special-session announcements as they are published.
 - Corporate-action adjustment continuity is guarded, but complete historical adjustment provenance still needs validation before long-window backtests.
 
@@ -72,12 +73,29 @@ Artifacts:
 
 ## Remaining phases
 
-1. Extend the sourced point-in-time EQ history, dividend actions, and benchmark from six months to the requested five-year period plus warm-up.
-2. Run and review the survivorship-safe five-year backtest with the same disclosed costs and slippage assumptions; compare the strategy against the current exploratory result.
-3. Accumulate at least one month of fresh forward paper sessions and review expectancy, win rate, profit factor, drawdown, and confidence calibration.
-4. Add dividend cash-action accounting before interpreting paper P&L as total return.
-5. Refresh/verify NSE holiday and special-session calendar coverage for 2027 before the year boundary.
-6. Only after the paper review, design the separate Kite integration and live-order approval flow.
+1. Extend sourced point-in-time EQ history, corporate actions, sector classifications, and benchmark from six months to five years plus indicator warm-up; then run and review survivorship-safe walk-forward evaluation.
+2. Accumulate at least one month of fresh paper sessions and compare adaptive risk independently with the fixed baseline. Review net expectancy, win/loss, drawdown, risk rejection, fill slippage, and score calibration.
+3. Assemble and verify complete sourced dividend action history, import it into the forward paper ledger, and validate coverage before interpreting paper performance as total return. Cash-credit accounting is implemented; action completeness is not.
+4. Add the sourced 2027 NSE holiday/special-session calendar after NSE publishes it. Until then, calendar lookups intentionally fail closed for 2027. The official 2026 circular is [NSE/CMTR/71775](https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf); no 2027 circular was found as of 30 November 2026.
+5. Continue validating tick aggregation and paper-position monitoring on live sessions. The stream now archives observed one-minute OHLC bars and reports current quote levels against open paper stops/targets; these observations are incomplete by nature and do not alter paper fills. Keep live signals and orders disabled.
+6. Keep Kite market-data ingestion separate from baseline strategy inputs until its adjustment, calendar, historical-identity, and coverage gates pass. Any future broker-order workflow requires a separate review; order placement remains disabled.
+
+## Five-year data phase progress
+
+- The available bundle contains 524 symbol files, 525 membership intervals, and 410 aligned Nifty benchmark sessions. Its documented span is 1 April 2025 through 26 November 2026, so it cannot cover a five-year test plus warm-up.
+- Added `historical_benchmark.py` and `scripts/fetch_historical_benchmarks.py` to retrieve aligned official Nifty 50 price and TRI data into a new, non-overwriting, hash-manifested archive. Price/TRI session mismatches fail closed, and the manifest leaves session-calendar verification false until checked separately.
+- The first 1 October 2020–30 November 2026 download attempt failed because this execution environment could not resolve `www.niftyindices.com`; no partial archive was written. The existing frozen bundle and result files were not changed.
+- Added `nifty500_membership.py` with source-attributed, date-effective include/exclude events and reverse application from a later official constituent snapshot. The existing six-month bundle builder now uses this event logic for the September/July 2026 changes instead of bespoke date conditionals.
+- Official NSE Indices publishes a [semi-annual Nifty 500 reconstitution schedule](https://niftyindices.com/resources/index-rebalancing-schedule), with changes announced by dated [press releases](https://www.niftyindices.com/press-release). The event ledger currently covers only the 2026 changes already used by the exploratory bundle; historical membership deltas for the full five-year window still need source reconciliation before replay.
+
+## Increment completed (30 November 2026): scan features and adaptive paper risk
+
+- The scanner now stores as-of trend, VCP, relative-strength, breakout/liquidity features and a transparent 0–100 rule quality score. RS ranks are cross-sectional within the scan universe; scores are not probabilities and do not change baseline eligibility.
+- Added an archived, hash-verified current Nifty 500 industry classification snapshot with freshness checks and a protected refresh action in the dashboard. This file is current-only; it is not valid for historical replay. Industry is only a coarse correlation proxy.
+- The forward paper journal now supports explicit `baseline_fixed_v1` (default) and `adaptive_risk_v1` profiles. Adaptive plans save their inputs, config fingerprint, tier, planned budget and reasons; they require manual paper approval and are rejected if portfolio, classification or cost-adjusted checks fail. Next-session fills are rechecked against the saved budget and portfolio limits.
+- The dashboard exposes risk-profile selection, setup quality, tier/budget, rejection counts and risk provenance in history. No live order path was added.
+- Verification: 100 root Python tests, 13 backend tests, and frontend production build passed. Network access was unavailable in the execution environment, so the official classification refresh endpoint was not exercised against NSE during this increment.
+- Remaining in phase 3: historical point-in-time sector inputs, independent adaptive-vs-fixed walk-forward evaluation, and broader portfolio loss/drawdown/order controls.
 
 
 ## Paper workflow implementation (27 November 2026)

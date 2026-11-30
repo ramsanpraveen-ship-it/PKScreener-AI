@@ -8,10 +8,33 @@ from strategy_features import (
     measure_breakout_features,
     measure_relative_strength_features,
     measure_vcp_features,
+    score_setup_quality,
 )
 
 
 class StrategyFeatureTests(unittest.TestCase):
+    def test_quality_score_is_feature_explained_and_not_a_probability(self):
+        result = score_setup_quality(
+            {"conditions_passed": 8, "total_conditions": 9},
+            {"depths_strictly_decreasing": True, "higher_lows": True,
+             "newest_to_oldest_contraction_atr_ratio": 0.8,
+             "average_contraction_volume_ratio": 0.6, "base_duration_sessions": 60},
+            90,
+            {"relative_volume_20d": 1.8, "breakout_close_position": 0.82,
+             "extension_from_pivot_pct": 1.5, "overhead_resistance_distance_pct": 6,
+             "average_traded_value_20d": 600_000_000},
+        )
+        self.assertEqual(result["status"], "COMPLETE")
+        self.assertGreater(result["score"], 85)
+        self.assertFalse(result["is_probability"])
+        self.assertIn("vcp_25", result["components"])
+
+    def test_quality_score_missing_measurements_do_not_pass(self):
+        result = score_setup_quality({"conditions_passed": 9}, {}, None, {})
+        self.assertEqual(result["status"], "INCOMPLETE")
+        self.assertIsNone(result["score"])
+        self.assertIn("relative_strength_percentile", result["missing_measurements"])
+
     def setUp(self):
         self.index = pd.bdate_range("2025-01-01", periods=300)
         close = pd.Series(np.linspace(100, 180, len(self.index)), index=self.index)

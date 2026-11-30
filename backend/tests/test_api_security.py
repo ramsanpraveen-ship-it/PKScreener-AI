@@ -43,6 +43,20 @@ class ApiSecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(local.status_code, 200)
         self.assertEqual(remote.status_code, 403)
 
+    async def test_kite_data_endpoints_require_the_local_bearer_token(self):
+        with patch.dict(os.environ, {"PKSCREENER_API_TOKEN": "test-secret"}):
+            for path in ("/api/kite/health", "/api/kite/quality", "/api/kite/historical",
+                         "/api/kite/instruments/refresh", "/api/kite/stream",
+                         "/api/kite/stream/start", "/api/kite/stream/stop",
+                         "/api/kite/stream/observations", "/api/forward-paper/live-monitor",
+                         "/api/kite/classifications/refresh", "/api/forward-paper/risk-profile"):
+                denied = await require_local_api_token(self.request(path=path), self.next_response)
+                allowed = await require_local_api_token(
+                    self.request(path=path, headers={"Authorization": "Bearer test-secret"}), self.next_response
+                )
+                self.assertEqual(denied.status_code, 401, path)
+                self.assertEqual(allowed.status_code, 200, path)
+
     def test_manual_trade_schemas_reject_non_finite_prices(self):
         with self.assertRaises(ValueError):
             ManualPositionRequest(symbol="ABC", quantity=1, entry_price=float("nan"),
