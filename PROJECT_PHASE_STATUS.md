@@ -4,7 +4,7 @@ Updated 30 November 2026 (IST). This is a local NSE cash-equity research and dec
 
 | Phase | Status | Evidence / remaining work |
 | --- | --- | --- |
-| 1. Market data and universe | Built | The inspected universe contains 496 raw symbols and 461 qualified symbols. |
+| 1. Market data and universe | Partial | The inspected universe contains 496 raw symbols and 461 qualified symbols. NSE cash calendars are now sourced for 2021–2026; 2027 remains incomplete. The 410 dates in the available benchmark (1 Apr 2025–26 Nov 2026) match the calendar exactly. Five-year point-in-time membership, stock history, and corporate actions remain incomplete. |
 | 2. Technical analysis | Built | Swing, VCP, trend, relative strength, breakout, and entry/exit modules are implemented. |
 | 3. Risk management | Fixed baseline active by default; adaptive profile integrated into forward paper | `adaptive_risk_v1` consumes as-of scan feature snapshots and the current official Nifty 500 industry map, journals config/hash/tier/budget/features, requires manual approval, and rechecks cost-adjusted actual fill plus portfolio caps. Missing classification/correlation inputs reject plans. Correlation is an industry proxy, not measured return correlation. Independent walk-forward comparison and daily/weekly loss, drawdown, and order-rate limits remain open. |
 | 4. Reliable full-universe screener | Live validation passed | Completed-session guard, bounded retries/backoff, OHLCV validation, one benchmark download per scan, recent-window Yahoo retry, safe completed-session cache, and official NSE bhavcopy fallback. Full 461-symbol scan passed freshness for 27 Nov 2026 with zero analysis errors. Seven newer listings were explicitly excluded for fewer than 253 aligned sessions. |
@@ -47,9 +47,9 @@ Artifacts:
 
 - Yahoo Finance remains the primary free source. It can omit or delay bars, so it is not treated as authoritative.
 - Official NSE daily security bhavcopy is the fallback for completed daily EQ bars. It does not provide a free live intraday feed. Scans are therefore completed-session research scans, not live quotes.
-- Zerodha Kite Connect market-data access is paid. Read-only OAuth, current instrument snapshots, bounded historical ingestion, quality reporting, and dashboard controls are now implemented, but no Kite credentials or session were configured during this increment and no Kite market-data request was made. Yahoo/NSE remain the existing scanner sources; Kite candles are unadjusted, unverified research data and do not feed the baseline or paper book.
+- Zerodha Kite Connect market-data access is paid. Read-only OAuth, current instrument snapshots, bounded historical ingestion, quality reporting, and dashboard controls are implemented. Local Kite API credentials are configured, but no session is authenticated; no Kite market-data request or live-session validation has occurred. Yahoo/NSE remain the existing scanner sources; Kite candles are unadjusted, unverified research data and do not feed the baseline or paper book.
 - A read-only Kite WebSocket monitor is implemented for explicitly selected current NSE EQ symbols. It enforces the documented per-connection cap, reconnects/resubscribes through Zerodha's client, tracks stale ticks, saves quote observations, and now produces separate tick-observed one-minute bars plus fresh-quote open-paper threshold alerts. These do not affect strategy signals, paper accounting, or daily history.
-- The 16:00 IST daily publication cutoff is a heuristic. The expected-session calendar must be updated and checked against NSE's official holiday/special-session announcements as they are published.
+- The 16:00 IST daily publication cutoff is a heuristic. Sourced NSE calendars now cover 2021–2026 with 2024/2026 amendments and listed special sessions. 2027 remains fail-closed pending official publication.
 - Corporate-action adjustment continuity is guarded, but complete historical adjustment provenance still needs validation before long-window backtests.
 
 ## Historical evaluation work

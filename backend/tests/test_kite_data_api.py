@@ -50,7 +50,7 @@ class KiteDataApiTests(unittest.TestCase):
     def test_api_quality_endpoint_reports_unknown_calendar_as_unverified(self):
         frame = pd.DataFrame(
             {"Open": [100], "High": [102], "Low": [99], "Close": [101], "Volume": [500]},
-            index=pd.DatetimeIndex(["2025-11-27T03:45:00Z"], name="Timestamp"),
+            index=pd.DatetimeIndex(["2020-11-27T03:45:00Z"], name="Timestamp"),
         )
         with tempfile.TemporaryDirectory() as directory:
             repository = MarketDataRepository(directory)

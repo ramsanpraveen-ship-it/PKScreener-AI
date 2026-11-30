@@ -196,8 +196,13 @@ class KiteDataProviderTests(unittest.TestCase):
         from nse_calendar import get_expected_nse_sessions
         sessions = get_expected_nse_sessions(date(2026, 11, 7), date(2026, 11, 10))
         self.assertIn(date(2026, 11, 8), sessions)
+        self.assertIn(date(2026, 2, 1), get_expected_nse_sessions(date(2026, 2, 1), date(2026, 2, 1)))
+        self.assertNotIn(date(2026, 1, 15), get_expected_nse_sessions(date(2026, 1, 15), date(2026, 1, 15)))
+        self.assertNotIn(date(2024, 1, 22), get_expected_nse_sessions(date(2024, 1, 22), date(2024, 1, 22)))
+        self.assertIn(date(2024, 1, 23), get_expected_nse_sessions(date(2024, 1, 22), date(2024, 1, 23)))
+        self.assertIn(date(2025, 1, 1), get_expected_nse_sessions(date(2025, 1, 1), date(2025, 1, 1)))
         with self.assertRaisesRegex(ValueError, "CALENDAR_UNAVAILABLE"):
-            get_expected_nse_sessions(date(2025, 1, 1), date(2025, 1, 10))
+            get_expected_nse_sessions(date(2027, 1, 1), date(2027, 1, 10))
 
 
 if __name__ == "__main__":

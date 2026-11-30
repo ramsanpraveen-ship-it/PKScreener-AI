@@ -54,8 +54,11 @@ Each normalized series now has a timestamped manifest with hashes for the raw
 and normalized files, observed instrument tokens, OHLCV/session diagnostics,
 corporate-action status, and historical-identity status. Daily bars are trimmed
 to the latest completed session where the sourced NSE calendar can establish
-that boundary. The calendar currently covers 2026 only. Expected-session gaps
-are checked only in supported dates; all other periods remain unverified.
+that boundary. Sourced NSE cash-market calendars now cover 2021–2026, including
+published amendments and Muhurat/Sunday sessions. The available 410-session
+benchmark from 1 April 2025 through 26 November 2026 matches the calendar
+exactly. 2027 remains unsupported until its official calendar is published and
+reconciled.
 
 Kite's current master is a current listing snapshot only. It cannot recover
 delisted instruments or point-in-time membership. Provider candles are kept
@@ -92,8 +95,8 @@ open.
 2. Add a persistent historical mapping and corporate-action source with
    independent raw and adjusted records. Never infer old symbols from today's
    master.
-3. Extend the sourced NSE calendar beyond 2026, add corporate-action and
-   historical-symbol sources, and require complete provenance before replay
+3. Add the official 2027 NSE calendar when published, add corporate-action
+   and historical-symbol sources, and require complete provenance before replay
    use. Quality alerts do not certify economic adjustment correctness.
 4. Keep `STRATEGY_BASELINE_SNAPSHOT.json` and all four baseline result files
    byte-identical throughout these changes.
@@ -107,6 +110,8 @@ utility at `scripts/fetch_historical_benchmarks.py`. It writes a new archive
 with price/TRI hashes only when both official series have identical session
 dates. Session-calendar verification remains a separate gate, and benchmark
 coverage alone cannot certify the required point-in-time constituent history.
+Local Kite API credentials are configured, but the Kite session is not
+authenticated, so no real Kite history or stream session has been validated.
 The existing 2026 membership reversal now uses source-attributed dated events
 in `nifty500_membership.py`; older semi-annual and ad-hoc changes still need to
 be reconciled from NSE Indices releases before the point-in-time universe is
