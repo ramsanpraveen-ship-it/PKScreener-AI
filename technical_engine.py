@@ -3,7 +3,8 @@ import json
 import traceback
 import time
 
-from market_data import fetch_stock_data
+from kite_scanner_data import fetch_kite_daily_frame as fetch_stock_data
+from market_data import calculate_atr
 
 from swing_detector import analyse_swings
 
@@ -12,10 +13,10 @@ from contraction_analyzer import analyse_contractions
 from trend_analyzer import analyse_trend_template
 
 from relative_strength import (
-    fetch_close_prices,
     analyse_relative_strength_from_data,
     INDEX_SYMBOL
 )
+from kite_scanner_data import fetch_kite_close_series
 
 from breakout_analyzer import analyse_breakout
 
@@ -58,7 +59,7 @@ def run_technical_analysis(
     stock_df = None
 
     if benchmark_df is None:
-        benchmark_df = fetch_close_prices(
+        benchmark_df = fetch_kite_close_series(
             INDEX_SYMBOL,
             period=period
         )
@@ -83,15 +84,22 @@ def run_technical_analysis(
         f"      Loaded {len(stock_df)} candles"
     )
 
+    # The former market-data loader attached ATR before returning candles.
+    # Kite's archive adapter intentionally returns raw OHLCV, so restore the
+    # derived indicator required by structural stop planning here.
+    stock_df = stock_df.copy()
+    if "ATR" not in stock_df.columns:
+        stock_df["ATR"] = calculate_atr(stock_df)
+
+    latest_date = str(stock_df.index[-1].date())
     aligned_sessions = len(
         stock_df["Close"].dropna().index.intersection(benchmark_df.dropna().index)
     )
     if aligned_sessions < 253:
-        latest_date = str(stock_df.index[-1].date())
         latest_source = (
             str(stock_df["DataSource"].iloc[-1])
             if "DataSource" in stock_df.columns
-            else "Yahoo Finance auto-adjusted OHLCV"
+            else "Kite Connect daily; adjustment status unavailable"
         )
         print(
             f"      Skipping: {aligned_sessions}/253 aligned sessions; "
@@ -216,13 +224,19 @@ def run_technical_analysis(
         stock_df,
         symbol=symbol
     )
+    core_conditions_pass = all((
+        bool(trend_result.get("trend_template_pass_without_rs")),
+        bool(relative_strength_result.get("relative_strength_pass")),
+        contraction_result.get("contraction_sequence", {}).get("decreasing") is True,
+    ))
     print("\n[7/7] Running entry and exit analysis...")
 
     entry_exit_result = analyse_entry_exit(
         df=stock_df,
         swing_analysis=swing_result,
         breakout_analysis=breakout_result,
-        symbol=symbol
+        symbol=symbol,
+        allow_unconfirmed_breakout=core_conditions_pass,
     )
 
     breakout_pivot = (breakout_result.get("pivot") or {}).get("pivot_price")
@@ -231,7 +245,7 @@ def run_technical_analysis(
     research_features = {
         "status": "MEASURED",
         "as_of": latest_date,
-        "source": stock_df["DataSource"].iloc[-1] if "DataSource" in stock_df.columns else "Yahoo Finance auto-adjusted OHLCV",
+        "source": stock_df["DataSource"].iloc[-1] if "DataSource" in stock_df.columns else "Kite Connect daily; adjustment status unavailable",
         "trend": {
             "conditions_passed": trend_result.get("conditions_passed"),
             "total_conditions": trend_result.get("total_conditions"),
@@ -269,10 +283,6 @@ def run_technical_analysis(
         stock_df["Close"].iloc[-1]
     )
 
-    latest_date = str(
-        stock_df.index[-1].date()
-    )
-
     # Trend qualification.
     trend_pass = bool(
         trend_result["trend_template_pass_without_rs"]
@@ -301,12 +311,6 @@ def run_technical_analysis(
     # ======================================
     # OVERALL SCREENING STATUS
     # ======================================
-
-    core_conditions_pass = all([
-        trend_pass,
-        relative_strength_pass,
-        vcp_sequence_pass
-    ])
 
     if not core_conditions_pass:
 
@@ -342,7 +346,7 @@ def run_technical_analysis(
             "latest_bar_source": (
                 str(stock_df["DataSource"].iloc[-1])
                 if "DataSource" in stock_df.columns
-                else "Yahoo Finance auto-adjusted OHLCV"
+                else "Kite Connect daily; adjustment status unavailable"
             )
         },
 

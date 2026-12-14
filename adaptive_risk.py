@@ -30,6 +30,9 @@ class AdaptiveRiskConfig:
     exceptional_risk_pct: float = 0.75
     max_risk_per_trade_pct: float = 0.75
     max_aggregate_open_risk_pct: float = 1.50
+    daily_loss_limit_pct: float = 2.0
+    max_drawdown_limit_pct: float = 10.0
+    max_entries_per_day: int = 3
     minimum_net_reward_risk: float = 2.0
     minimum_holding_sessions: int = 2
     maximum_holding_sessions: int = 20
@@ -45,9 +48,10 @@ class AdaptiveRiskConfig:
     standard_score_minimum: float = 65.0
     require_sector_classification: bool = True
     require_correlation_group: bool = True
+    automatic_paper_trading_enabled: bool = True
     allow_live_orders: bool = False
     paper_trading_only: bool = True
-    require_manual_approval: bool = True
+    require_manual_approval: bool = False
 
     def validate(self) -> "AdaptiveRiskConfig":
         numeric_positive = (
@@ -55,6 +59,7 @@ class AdaptiveRiskConfig:
             "minimum_net_reward_risk", "maximum_volume_participation_pct",
             "gap_stress_pct", "standard_score_minimum", "exceptional_score_minimum",
             "minimum_setup_quality_score",
+            "daily_loss_limit_pct", "max_drawdown_limit_pct",
         )
         for name in numeric_positive:
             value = getattr(self, name)
@@ -64,6 +69,7 @@ class AdaptiveRiskConfig:
             "reduced_risk_pct", "standard_risk_pct", "exceptional_risk_pct",
             "max_risk_per_trade_pct", "max_aggregate_open_risk_pct",
             "maximum_volume_participation_pct", "gap_stress_pct",
+            "daily_loss_limit_pct", "max_drawdown_limit_pct",
         )
         for name in pct_values:
             value = float(getattr(self, name))
@@ -78,8 +84,11 @@ class AdaptiveRiskConfig:
             raise ValueError("deployment and position limits cannot exceed starting capital/deployment")
         if self.max_positions < 1 or self.maximum_sector_positions < 1 or self.maximum_correlation_group_positions < 1:
             raise ValueError("position limits must be positive integers")
-        if self.minimum_holding_sessions < 1 or self.maximum_holding_sessions < self.minimum_holding_sessions:
-            raise ValueError("holding session limits are invalid")
+        if isinstance(self.max_entries_per_day, bool) or not isinstance(self.max_entries_per_day, int) or self.max_entries_per_day < 1:
+            raise ValueError("max_entries_per_day must be a positive integer")
+        if (self.minimum_holding_sessions < 2 or self.maximum_holding_sessions < self.minimum_holding_sessions
+                or self.maximum_holding_sessions > 20):
+            raise ValueError("swing holding limits must be between 2 and 20 sessions")
         if not math.isfinite(self.slippage_bps_per_side) or self.slippage_bps_per_side < 0:
             raise ValueError("slippage_bps_per_side must be finite and nonnegative")
         for name in ("buy_cost_rate", "sell_cost_rate"):
@@ -88,8 +97,12 @@ class AdaptiveRiskConfig:
                 raise ValueError(f"{name} must be finite and between 0 and 1")
         if self.exceptional_score_minimum <= self.standard_score_minimum:
             raise ValueError("exceptional score threshold must exceed standard threshold")
-        if self.allow_live_orders or not self.paper_trading_only or not self.require_manual_approval:
-            raise ValueError("adaptive risk config must remain paper-only with manual approval and no live orders")
+        if not isinstance(self.require_manual_approval, bool):
+            raise ValueError("require_manual_approval must be a boolean")
+        if not isinstance(self.automatic_paper_trading_enabled, bool):
+            raise ValueError("automatic_paper_trading_enabled must be a boolean")
+        if self.allow_live_orders or not self.paper_trading_only:
+            raise ValueError("adaptive risk config must remain paper-only with no live orders")
         return self
 
     def to_dict(self) -> dict[str, Any]:

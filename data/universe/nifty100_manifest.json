@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "index": "NIFTY 100",
+  "expected_constituents": 100,
+  "constituent_count": 100,
+  "series": "EQ",
+  "source_url": "https://nsearchives.nseindia.com/content/indices/ind_nifty100list.csv",
+  "response_url": "https://nsearchives.nseindia.com/content/indices/ind_nifty100list.csv",
+  "source_page_url": "https://betanseapi.nseindia.com/static/products-services/indices-nifty100-index",
+  "retrieved_at_utc": "2026-12-07T08:17:18+00:00",
+  "raw_archive": "nifty100_constituents_20261207T081718Z_source.csv",
+  "raw_sha256": "0a53ad14c15e9ec258dc72117a8c0699546ec25f2d283c47d53412e2de8a06fc",
+  "normalized_sha256": "8baf171aa70fba55258e517ee74eb390a4fea61ed9744416096436dacc1bffe3",
+  "membership_scope": "current snapshot only; not point-in-time history"
+}

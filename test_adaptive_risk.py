@@ -77,6 +77,12 @@ class AdaptiveRiskTests(unittest.TestCase):
             AdaptiveRiskConfig(exceptional_risk_pct=1.0).validate()
         with self.assertRaises(ValueError):
             AdaptiveRiskConfig(allow_live_orders=True).validate()
+        with self.assertRaises(ValueError):
+            AdaptiveRiskConfig(automatic_paper_trading_enabled="false").validate()
+        with self.assertRaises(ValueError):
+            AdaptiveRiskConfig(maximum_holding_sessions=21).validate()
+        with self.assertRaises(ValueError):
+            AdaptiveRiskConfig(minimum_holding_sessions=1).validate()
 
     def test_current_equity_and_malformed_score_are_required(self):
         self.account.pop("equity")

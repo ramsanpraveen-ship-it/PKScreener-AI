@@ -24,6 +24,7 @@ def analyse_entry_exit(
     swing_analysis,
     breakout_analysis,
     symbol="UNKNOWN",
+    allow_unconfirmed_breakout=False,
 ):
 
     if df is None or df.empty:
@@ -32,8 +33,8 @@ def analyse_entry_exit(
     if "ATR" not in df.columns or "Close" not in df.columns:
         return reject("Required price or ATR data unavailable")
 
-    # Require confirmed breakout
-    if not breakout_analysis.get("breakout_confirmed", False):
+    breakout_confirmed = bool(breakout_analysis.get("breakout_confirmed", False))
+    if not breakout_confirmed and not allow_unconfirmed_breakout:
         return reject("Breakout has not been confirmed")
 
     breakout_level = breakout_analysis.get("breakout_level")
@@ -41,9 +42,12 @@ def analyse_entry_exit(
     if breakout_level is None:
         return reject("Breakout level unavailable")
 
-    # Use latest daily close as estimated entry reference.
-    # This is NOT a guaranteed execution price.
-    entry_price = float(df["Close"].iloc[-1])
+    # A confirmed signal uses its close. A watch setup plans levels at its
+    # prospective breakout trigger so live confirmation can still be risk-checked.
+    entry_price = (
+        float(df["Close"].iloc[-1]) if breakout_confirmed
+        else float(breakout_level)
+    )
 
     if not math.isfinite(entry_price) or entry_price <= 0:
         return reject("Invalid entry reference price")
@@ -127,7 +131,10 @@ def analyse_entry_exit(
         "status": "LEVELS_CALCULATED",
 
         "entry_price": round(entry_price, 2),
-        "entry_price_type": "LATEST_DAILY_CLOSE_REFERENCE",
+        "entry_price_type": (
+            "LATEST_DAILY_CLOSE_REFERENCE" if breakout_confirmed
+            else "PROSPECTIVE_BREAKOUT_TRIGGER"
+        ),
 
         "breakout_level": round(float(breakout_level), 2),
 
@@ -154,7 +161,7 @@ def analyse_entry_exit(
             "Stop is based on a recent confirmed swing low.",
             "2R is a planning reference, not a guaranteed target.",
             "Slippage and transaction costs are excluded.",
-            "Manual approval is required.",
-            "No order has been placed."
+            "Paper execution remains gated by live confirmation and risk checks.",
+            "No broker order has been placed."
         ],
     }

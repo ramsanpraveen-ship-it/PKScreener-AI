@@ -53,3 +53,7 @@ class KiteHistoricalRequest(BaseModel):
 
 class KiteStreamRequest(BaseModel):
     symbols: list[str] = Field(min_length=1, max_length=3000)
+
+
+class SwingUniverseRequest(BaseModel):
+    universe_id: Literal["NIFTY50", "NIFTY100", "NIFTY500"]

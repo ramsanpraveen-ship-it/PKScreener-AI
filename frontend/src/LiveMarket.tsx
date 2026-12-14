@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert, Box, Button, Card, CardContent, CircularProgress, Divider,
   MenuItem, Table, TableBody, TableCell, TableHead, TableRow, TextField,
@@ -15,7 +15,7 @@ const turnover = (price: number | null | undefined, shares: number | undefined) 
   price == null || !shares ? '—' : `₹${(price * shares / 10_000_000).toLocaleString('en-IN', { maximumFractionDigits: 1 })} Cr`;
 const dateString = (value: Date) => new Date(value.getTime() - value.getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
 
-export default function LiveMarket() {
+export default function LiveMarket({ swingUniverseLabel = 'Nifty 100' }: { swingUniverseLabel?: string }) {
   const [data, setData] = useState<LiveMarketData | null>(null);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
@@ -35,6 +35,8 @@ export default function LiveMarket() {
   const [paperMonitor, setPaperMonitor] = useState<LivePaperMonitor | null>(null);
   const [streamSymbols, setStreamSymbols] = useState('INFY, RELIANCE, TCS');
   const [streamBusy, setStreamBusy] = useState(false);
+  const streamRef = useRef<KiteStreamStatus | null>(null);
+  const lastPaperSubscribeAttempt = useRef(0);
   const [historySymbol, setHistorySymbol] = useState('INFY');
   const [historyInterval, setHistoryInterval] = useState('day');
   const [historyEnd, setHistoryEnd] = useState(localDate());
@@ -70,9 +72,26 @@ export default function LiveMarket() {
   }, []);
 
   const refreshStream = useCallback(async () => {
-    try { setStream(await api.kiteStreamStatus()); } catch { /* Health panel reports API availability. */ }
+    let currentStream = streamRef.current;
+    try { currentStream = await api.kiteStreamStatus(); streamRef.current = currentStream; setStream(currentStream); } catch { /* Health panel reports API availability. */ }
     try { setObservations(await api.kiteStreamObservations()); } catch { /* Stream status remains available independently. */ }
-    try { setPaperMonitor(await api.forwardPaperLiveMonitor()); } catch { /* Paper monitor requires the local API. */ }
+    try {
+      const monitor = await api.forwardPaperLiveMonitor();
+      setPaperMonitor(monitor);
+      const missingPositionQuoteSubscription = monitor.positions.some(position => !currentStream?.symbols.includes(position.symbol));
+      if (missingPositionQuoteSubscription && Date.now() - lastPaperSubscribeAttempt.current >= 30_000) {
+        lastPaperSubscribeAttempt.current = Date.now();
+        const updated = await api.ensureKitePaperStream();
+        currentStream = updated;
+        streamRef.current = updated;
+        setStream(updated);
+        setConnectError('');
+      }
+    } catch (error) {
+      if (lastPaperSubscribeAttempt.current && Date.now() - lastPaperSubscribeAttempt.current < 35_000) {
+        setConnectError(error instanceof Error ? `Automatic paper quote monitoring could not start: ${error.message}` : 'Automatic paper quote monitoring could not start.');
+      }
+    }
   }, []);
 
   useEffect(() => {
@@ -169,13 +188,6 @@ export default function LiveMarket() {
     } finally { setStreamBusy(false); }
   };
 
-  const stopStream = async () => {
-    setStreamBusy(true);
-    try { setStream(await api.stopKiteStream()); }
-    catch (error) { setConnectError(error instanceof Error ? error.message : 'Could not stop Kite WebSocket stream.'); }
-    finally { setStreamBusy(false); }
-  };
-
   const quotes = useMemo(() => (data?.quotes ?? [])
     .filter(row => row.symbol.includes(search.trim().toUpperCase()))
     .slice()
@@ -184,24 +196,23 @@ export default function LiveMarket() {
   return <Card sx={{ mt: 3 }}><CardContent>
     <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: { xs: 'stretch', sm: 'center' }, gap: 1, flexDirection: { xs: 'column', sm: 'row' } }}>
       <Box>
-        <Typography variant="h6" fontWeight={700}>Live NSE market · Kite Connect</Typography>
-        <Typography variant="body2" color="text.secondary">Read-only live quotes for the local Nifty 500 universe; refreshed every minute.</Typography>
+        <Typography variant="h6" fontWeight={700}>Nifty 500 quote list · Kite Connect</Typography>
+        <Typography variant="body2" color="text.secondary">Read-only quotes for the local Nifty 500 list, refreshed every minute. This is separate from the active {swingUniverseLabel} swing scanner and does not change its stock count.</Typography>
       </Box>
       <Button variant="outlined" startIcon={loading ? <CircularProgress size={16} /> : <RefreshIcon />} disabled={loading} onClick={() => void refresh(true)}>Refresh quotes</Button>
     </Box>
 
     {connectError && <Alert severity="warning" sx={{ mt: 2 }} onClose={() => setConnectError('')}>{connectError}</Alert>}
     <Divider sx={{ my: 2 }} />
-    <Typography variant="subtitle1" fontWeight={700}>Read-only WebSocket monitor</Typography>
+    <Typography variant="subtitle1" fontWeight={700}>Managed read-only WebSocket monitor</Typography>
     <Typography variant="body2" color="text.secondary">Quote ticks are timestamp-checked, saved locally, and never create signals or orders. Subscriptions require the latest archived NSE instrument master.</Typography>
     <Box sx={{ display: 'flex', gap: 1, alignItems: 'center', flexWrap: 'wrap', mt: 1 }}>
-      <TextField size="small" label="NSE symbols (comma separated)" value={streamSymbols} onChange={event => setStreamSymbols(event.target.value)} sx={{ minWidth: 310 }} />
-      <Button variant="outlined" disabled={streamBusy} onClick={() => void startStream()}>Start stream</Button>
-      <Button variant="text" disabled={streamBusy || !stream?.subscribed_symbols} onClick={() => void stopStream()}>Stop</Button>
+      <TextField size="small" label="Extra NSE symbols to monitor" value={streamSymbols} onChange={event => setStreamSymbols(event.target.value)} sx={{ minWidth: 310 }} />
+      <Button variant="outlined" disabled={streamBusy} onClick={() => void startStream()}>Add symbols</Button>
       <Typography variant="body2">{stream?.state ?? 'DISCONNECTED'} · {stream?.subscribed_symbols ?? 0} symbols · {stream?.accepted_tick_count ?? 0} ticks · last tick {stream?.last_tick_age_seconds == null ? '—' : `${stream.last_tick_age_seconds}s ago`}</Typography>
     </Box>
     {stream?.last_error && <Alert severity="warning" sx={{ mt: 1 }}>{stream.last_error}</Alert>}
-    <Alert severity="info" sx={{ mt: 1 }}>One-minute bars contain observed ticks only; gaps mean the OHLC may not cover every trade. Bars are archived separately and are not strategy inputs. Paper stop/target crossings are quote alerts, not simulated fills or execution instructions.</Alert>
+    <Alert severity="info" sx={{ mt: 1 }}>Intraday candles use observed ticks only. Live setup confirmation uses completed one-minute candles; forming bars never confirm an entry. The stream subscribes the selected {swingUniverseLabel} swing universe and open paper positions. Fresh in-session ticks simulate risk-checked paper entries plus stop-market or target-limit exits. No broker orders are placed.</Alert>
     <Typography variant="subtitle2" sx={{ mt: 1 }}>Current one-minute observations</Typography>
     <Box sx={{ overflowX: 'auto' }}><Table size="small"><TableHead><TableRow><TableCell>Symbol</TableCell><TableCell>Minute UTC</TableCell><TableCell>O / H / L / C</TableCell><TableCell>Ticks</TableCell></TableRow></TableHead><TableBody>
       {(observations?.current_minute_bars ?? []).map((bar: KiteMinuteObservation) => <TableRow key={bar.symbol}><TableCell>{bar.symbol}</TableCell><TableCell>{bar.minute_utc}</TableCell><TableCell>{[bar.open, bar.high, bar.low, bar.close].map(value => value.toFixed(2)).join(' / ')}</TableCell><TableCell>{bar.tick_count}{bar.complete ? '' : ' · forming'}</TableCell></TableRow>)}

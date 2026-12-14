@@ -1,145 +1,69 @@
 # PKScreener-AI
 
-Local research and paper-trading tools for NSE cash-equity swing setups. The
-project combines a deterministic Python screening and risk engine with a React
-dashboard and an optional local Ollama analyst. Python remains authoritative
-for signals, sizing, and risk decisions; the language model only explains the
-analysis.
+Local research and automatic paper-trading dashboard for NSE Nifty 100 swing setups. The product focuses on five pages: Scanner, P&L Calendar, Trade History, Strategy Analytics, and Settings. Python owns signal qualification, sizing, costs, and risk decisions; optional language-model explanations cannot change them.
 
-> **Research software, not investment advice.** All trading modes simulate
-> activity only. The project has no broker order integration, and live orders
-> are disabled.
+> Research software only. Kite access is read-only. No live broker order placement is enabled.
 
-## What it includes
+## Current research status
 
-- NSE cash-equity universe filtering and daily market-data freshness checks.
-- Trend-template, VCP-style contraction, relative-strength, swing, and
-  breakout analysis.
-- Deterministic entry, exit, and position sizing under portfolio risk limits.
-- Manual, approval-based, and paper-auto forward simulation modes.
-- A FastAPI service and React/TypeScript dashboard for screening, paper trades,
-  and historical replay.
-- A provenance-checked historical backtest engine with next-session execution,
-  transaction-cost estimates, point-in-time universe validation, and
-  chronological walk-forward reporting when sufficient history is provided.
-- Optional local Ollama explanations. AI output cannot override Python prices,
-  quantities, or risk decisions.
-- A read-only strategy-intelligence panel with non-gating VCP, relative-strength,
-  breakout, market-regime, MFE/MAE, and failure-tag diagnostics for the saved
-  baseline sample.
-- An optional read-only Kite Connect live-quote panel for the local Nifty 500
-  universe; it surfaces live movers but does not alter the historical strategy
-  scan, EOD signals, or paper-trade execution.
-- A read-only Kite WebSocket monitor for selected current NSE EQ symbols, with
-  reconnect/freshness status and a local quote-observation audit trail.
-- An independent `adaptive_risk_v1` planner with persisted risk tiers, cost and
-  gap stress estimates, portfolio constraints, and actual-fill rechecks. It
-  remains out of scanner and backtest flows until input coverage is complete.
-- A protected local Kite Connect history workflow with raw/normalized archives,
-  SHA-256 provenance manifests, calendar/data-quality diagnostics, and explicit
-  unadjusted/corporate-action status; these records are not backtest eligible.
+- The scanner is limited to the verified current Nifty 100 snapshot and returns at most 10 qualified candidates. It fails closed when the latest scan does not prove complete, fresh stock and benchmark dates.
+- `baseline_v1` is exploratory. There are currently zero strategies validated for untouched out-of-sample trading; the UI labels this limitation.
+- The saved baseline replay has 12 trades over six months. It is not evidence of a profitable strategy.
+- The five-year data audit is incomplete: stock archives cover 1 April 2025–26 November 2026, and point-in-time membership intervals cover 25 May–26 November 2026. Corporate-action completeness and Kite adjustment provenance are also unverified.
+- As checked on 7 December 2026, the latest completed session before the close is 4 December. The Scanner screen can start a full Nifty 100 daily refresh from Kite Historical API when the validated scan is stale. The live layer subscribes the verified universe in full mode for exchange timestamps and traded volume; the resulting daily setups are still gated by the per-symbol and benchmark freshness manifest.
 
-## Risk and execution boundaries
+## Paper execution
 
-The default account configuration is ₹100,000 starting capital, ₹60,000 maximum
-deployment, ₹500 maximum risk per trade, three concurrent positions, and a
-₹20,000 per-position cap. The backtest uses long-only NSE cash-equity positions,
-next-session entries, adverse slippage, delivery-cost estimates, stop-first
-handling when OHLC data cannot establish intraday ordering, and a maximum
-20-session holding period.
+Qualified fresh daily signals queue automatically without manual approval. On the following session, a fresh Kite tick can trigger a risk-checked simulated limit fill; quote timestamp and fill assumptions are recorded in the existing `forward_trades` ledger. The completed daily bar reconciles same-session stop/target behavior at the close. Live-qualified `SETUP_WATCH` rows require a completed one-minute candle, strong close, volume threshold, and extension limit before they can create a paper fill.
 
-No F&O, leverage, short selling, broker credentials, or automated broker orders
-are part of this project. Forward paper automation records simulated trades
-only.
+Open positions continue through stop, target, and maximum-holding rules. When Kite is authenticated, the API subscribes the verified Nifty 100 universe plus eligible paper positions on one reconnecting read-only stream. Fresh stop quotes include configured adverse slippage; target limits fill at the target without adverse exit slippage. Stale, delayed, or out-of-session ticks cannot create a fill. If Kite is unavailable, live entries and quote exits pause; completed daily-bar processing remains separate.
 
-## Requirements
+Defaults include ₹100,000 starting capital, ₹60,000 maximum deployment, three positions, ₹20,000 maximum position value, 0.75% maximum risk per trade, 1.5% aggregate open risk, 2% daily loss limit, 10% drawdown limit, three entries per day, minimum 2.0 net reward-to-risk, and a 20-session maximum hold. These are research defaults, not optimized settings. Settings changes are validated and audit logged. Pausing new entries does not stop monitoring of open positions.
 
-- Python 3.10 or newer
-- Node.js 20 or newer and npm
-- PostgreSQL for the dashboard's manual portfolio/watchlist database
-- Optional: Ollama with the model named in `Modelfile`
+The SQLite `forward_trades` table is the only active paper-trade write model. `canonical_trade_ledger` is a read-only history projection that preserves legacy Postgres records. Legacy manual trade and portfolio create/close APIs return `410 Gone`; their existing records and read paths are retained. Possible cross-store duplicate rows are flagged for human review and are never silently merged.
 
-Create a virtual environment and install the Python dependencies:
+## Local setup
+
+Requirements: Python 3.10+, Node.js 20+, and npm. PostgreSQL is optional and is used only to refresh retained legacy history and serve older watchlist data; the forward paper book is local SQLite.
 
 ```sh
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 .venv/bin/pip install -r backend/requirements.txt
+cd frontend && npm ci
 ```
 
-The database URL is read from `DATABASE_URL`. For a local PostgreSQL database:
-
-```sh
-export DATABASE_URL='postgresql+psycopg://localhost/pkscreener_ai'
-```
-
-Start the API from the project root (the script creates a local bearer token on first launch):
+Start the API from the repository root. On first start, the script creates a random local bearer token in the ignored `.env` file and binds only to loopback:
 
 ```sh
 ./scripts/run_local_api.sh
 ```
 
-In a second terminal, start the dashboard:
+In another terminal, start the dashboard:
 
 ```sh
 cd frontend
-npm install
 npm run dev
 ```
 
-Open `http://127.0.0.1:5173` and enter the token from the ignored `.env` file. The API requires the token and rejects non-loopback requests. For more
-dashboard and API details, see [DASHBOARD_README.md](DASHBOARD_README.md).
+Open <http://127.0.0.1:5173> and enter `PKSCREENER_API_TOKEN` from `.env`. The API rejects non-loopback clients and protects authenticated routes with that token. See [DASHBOARD_README.md](DASHBOARD_README.md) for operating details.
 
-## Running tests and building the dashboard
+## Kite setup
+
+Add the Kite app key, secret, and loopback callback to the ignored `.env` file, restart the API, and use **Connect Kite** in Settings → Kite connection and market-data tools. The callback is `http://127.0.0.1:8000/api/kite/callback`. The access token is held in backend memory and expires; reconnect after expiry or an API restart. Refresh the current NSE instrument master before using the WebSocket monitor. After Kite connects, the Scanner automatically starts a two-year daily Nifty 100 and Nifty 50 scan from Kite Historical API when the latest validated scan is stale. The stream uses Kite full mode for live exchange timestamps and volume. Kite data remains read-only and its current historical archives are not accepted as backtest inputs.
+
+## Daily paper scan
+
+For scheduled runs on macOS, install the optional LaunchAgent with `./scripts/install_daily_paper_agent.sh`. It runs `scripts/run_daily_paper.sh` on weekdays after the configured session cutoff. The runner skips weekends, holidays, duplicate sessions, and sessions not covered by the NSE calendar. Logs are written under `data/logs/`. Remove it with `./scripts/uninstall_daily_paper_agent.sh`.
+
+Before interpreting a scan, confirm the Scanner page reports `FRESH` for the expected NSE session. A stale or partial scan hides candidates and does not advance the paper journal. Never use an older scan as a substitute for the expected date.
+
+## Validation
 
 ```sh
 .venv/bin/python -m unittest discover -v
+.venv/bin/python -m unittest discover -s backend/tests -v
 cd frontend && npm run build
 ```
 
-## Historical backtesting
-
-The repository contains a small **exploratory six-month replay report** from
-26 May 2026 through 26 November 2026. It records 12 trades and a +1.31% net
-return versus +9.04% for the Nifty 50 TRI during that interval. This is a small
-sample and is not evidence of a validated or profitable strategy. Historical
-report files are under `data/backtest/results/`.
-
-Raw market data and local scan state are excluded from Git. The saved input
-bundle currently covers only 1 April 2025 through 26 November 2026, which is
-not enough to support a five-year walk-forward study. Do not claim five-year
-validation until the point-in-time constituent history, OHLCV and dividend
-actions, and benchmark TRI cover the full test window and indicator warm-up.
-
-To run a backtest after preparing a complete bundle, follow
-[BACKTEST_README.md](BACKTEST_README.md). The engine deliberately fails closed
-when historical membership, daily bars, dividends, or benchmark coverage are
-missing. It does not substitute today's constituents for historical members.
-
-The strategy-intelligence diagnostics are generated separately from the saved
-baseline artifacts:
-
-```sh
-.venv/bin/python tools/generate_strategy_intelligence_report.py
-```
-
-The command writes to a unique `data/backtest/experiments/` directory and
-refuses to overwrite the frozen baseline. It describes the inspected 12-trade
-sample only; it does not estimate a reliable win rate or select improved entry
-or exit rules. Alternative-entry/exit and five-year walk-forward validation
-remain blocked until sufficient untouched, provenance-checked historical data
-is available. See [the implementation plan](STRATEGY_INTELLIGENCE_IMPLEMENTATION_PLAN.md),
-[failure analysis](STRATEGY_FAILURE_ANALYSIS.md), and
-[experiment status](STRATEGY_EXPERIMENT_COMPARISON.md).
-
-## Local-only integrations
-
-Telegram alerts are optional and disabled unless `TELEGRAM_BOT_TOKEN` and
-`TELEGRAM_CHAT_ID` are set in the API process environment. Never commit these
-values. The daily macOS paper-scan scheduler is optional; its installer creates
-a user-specific LaunchAgent from the current checkout path. See
-[PAPER_EVALUATION_PLAN.md](PAPER_EVALUATION_PLAN.md) for its operating notes.
-
-## Repository description
-
-Suggested GitHub description: **Local NSE cash-equity research and paper-trading platform with deterministic screening, risk management, and walk-forward backtesting. No broker order execution.**
+See [FOCUSED_SWING_APP_PLAN.md](FOCUSED_SWING_APP_PLAN.md) for phases, evidence, and remaining gates; [BASELINE_MIGRATION_MAP.md](BASELINE_MIGRATION_MAP.md) for the repository audit; and [BACKTEST_README.md](BACKTEST_README.md) for historical replay requirements. Do not call the current strategy validated or profitable until point-in-time membership, adjusted price/action history, and untouched walk-forward evaluation pass.

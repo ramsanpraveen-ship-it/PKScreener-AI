@@ -23,6 +23,8 @@ frontend/tsconfig.tsbuildinfo
 
 # Local scans, market data, and caches are not source code
 data/*
+!data/universe/
+!data/universe/**
 !data/backtest/
 data/backtest/*
 !data/backtest/results/

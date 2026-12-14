@@ -56,6 +56,21 @@ class StockScreenerFeatureTests(unittest.TestCase):
         self.assertEqual([row["relative_strength_percentile"] for row in ranked], [50, 50])
         self.assertTrue(all(row["setup_quality_status"] == "INCOMPLETE" for row in ranked))
 
+    def test_only_top_ten_confirmed_candidates_are_eligible(self):
+        rows = [{
+            "symbol": f"S{index:03d}", "analysis_date": "2026-11-30",
+            "candidate_status": "BREAKOUT_CONFIRMED", "relative_strength": index,
+            "trend_conditions_passed": 8, "planned_quantity": 1,
+            "minimum_net_reward_risk_pass": True,
+            "research_features": feature_snapshot(),
+        } for index in range(12)]
+        ranked = rank_results(rows)
+        eligible = [row for row in ranked if row["eligible_for_paper"]]
+        self.assertEqual(len(eligible), 10)
+        self.assertEqual([row["rank"] for row in eligible], list(range(1, 11)))
+        self.assertEqual(eligible[0]["symbol"], "S011")
+        self.assertFalse(next(row for row in ranked if row["symbol"] == "S001")["eligible_for_paper"])
+
 
 if __name__ == "__main__":
     unittest.main()

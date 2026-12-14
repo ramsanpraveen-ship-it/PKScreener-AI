@@ -2,21 +2,23 @@
 import csv
 import hashlib
 import json
+import math
 import sqlite3
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
 
 from market_data import _nse_eq_bar
 from nse_calendar import is_nse_trading_day
+from nse_calendar import IST
 from risk_manager import (MAX_DEPLOYMENT, MAX_OPEN_POSITIONS,
                           MAX_POSITION_VALUE, MAX_RISK_PER_TRADE,
                           MAX_AGGREGATE_OPEN_RISK)
+from trade_economics import calculate_net_reward_risk_for_fill, calculate_trade_plan
 
 DB_PATH = Path(__file__).resolve().parent / "data" / "forward_paper.sqlite3"
 SLIPPAGE_BPS_PER_SIDE = 5.0
-AUTO_CONFIDENCE_THRESHOLD = 90.0
 LEGACY_RISK_PROFILE_VERSION = "baseline_fixed_v1"
 
 
@@ -27,24 +29,52 @@ def _connect(path=DB_PATH):
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("CREATE TABLE IF NOT EXISTS paper_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-    db.execute("INSERT OR IGNORE INTO paper_settings(key,value) VALUES('mode','ask')")
+    db.execute("""CREATE TABLE IF NOT EXISTS quote_trigger_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, trade_id INTEGER NOT NULL UNIQUE,
+        symbol TEXT NOT NULL, observed_at_utc TEXT NOT NULL, observed_price REAL NOT NULL,
+        trigger TEXT NOT NULL, assumed_fill_price REAL NOT NULL, source TEXT NOT NULL
+    )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS quote_entry_trigger_events (
+        trade_id INTEGER PRIMARY KEY, symbol TEXT NOT NULL, observed_at_utc TEXT NOT NULL,
+        observed_price REAL NOT NULL, entry_limit REAL NOT NULL,
+        trigger TEXT NOT NULL, fill_status TEXT NOT NULL, source TEXT NOT NULL
+    )""")
+    event_columns = {row[1] for row in db.execute("PRAGMA table_info(quote_entry_trigger_events)")}
+    for column, sql_type in {"assumed_fill_price": "REAL", "filled_quantity": "INTEGER"}.items():
+        if column not in event_columns:
+            db.execute(f"ALTER TABLE quote_entry_trigger_events ADD COLUMN {column} {sql_type}")
+    db.execute("""CREATE TABLE IF NOT EXISTS paper_risk_config_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, changed_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        old_config_json TEXT NOT NULL, new_config_json TEXT NOT NULL, source TEXT NOT NULL
+    )""")
+    db.execute("INSERT OR IGNORE INTO paper_settings(key,value) VALUES('mode','auto')")
+    # Upgrade the execution preference only. Existing trade rows and their
+    # approval states are preserved; new qualified scans queue automatically.
+    db.execute("UPDATE paper_settings SET value='auto' WHERE key='mode' AND value IN ('ask','manual')")
     db.execute("INSERT OR IGNORE INTO paper_settings(key,value) VALUES('risk_profile','baseline_fixed_v1')")
     db.execute("""CREATE TABLE IF NOT EXISTS paper_sessions (
         session_date TEXT PRIMARY KEY, scan_file TEXT NOT NULL, processed_at TEXT DEFAULT CURRENT_TIMESTAMP,
         queued INTEGER NOT NULL DEFAULT 0, opened INTEGER NOT NULL DEFAULT 0, closed INTEGER NOT NULL DEFAULT 0,
-        rejected INTEGER NOT NULL DEFAULT 0
+        rejected INTEGER NOT NULL DEFAULT 0, circuit_breaker TEXT
     )""")
     session_columns = {row[1] for row in db.execute("PRAGMA table_info(paper_sessions)")}
     if "rejected" not in session_columns:
         db.execute("ALTER TABLE paper_sessions ADD COLUMN rejected INTEGER NOT NULL DEFAULT 0")
+    if "circuit_breaker" not in session_columns:
+        db.execute("ALTER TABLE paper_sessions ADD COLUMN circuit_breaker TEXT")
+    db.execute("""CREATE TABLE IF NOT EXISTS paper_equity_snapshots (
+        session_date TEXT PRIMARY KEY, equity REAL NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )""")
     db.execute("""CREATE TABLE IF NOT EXISTS forward_trades (
         id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, signal_date TEXT NOT NULL,
         signal_rank REAL NOT NULL DEFAULT 0, confidence_pct REAL NOT NULL DEFAULT 0, reference_close REAL NOT NULL,
         stop_loss REAL NOT NULL, target_price REAL NOT NULL,
         status TEXT NOT NULL, quantity INTEGER NOT NULL DEFAULT 0,
         planned_quantity INTEGER NOT NULL DEFAULT 0,
+        entry_fill_status TEXT, unfilled_quantity INTEGER,
+        planned_average_volume REAL,
         entry_date TEXT, entry_price REAL, exit_date TEXT, exit_price REAL,
-        exit_reason TEXT, fees REAL NOT NULL DEFAULT 0, net_pnl REAL,
+        exit_reason TEXT, fees REAL NOT NULL DEFAULT 0, slippage REAL, net_pnl REAL,
         mark_price REAL, unrealized_pnl REAL, holding_sessions INTEGER NOT NULL DEFAULT 0,
         dividend_cash REAL NOT NULL DEFAULT 0,
         strategy_version TEXT, risk_profile_version TEXT, risk_profile_status TEXT,
@@ -62,6 +92,10 @@ def _connect(path=DB_PATH):
         "sector": "TEXT", "industry": "TEXT", "correlation_group": "TEXT", "correlation_method": "TEXT",
         "setup_quality_score": "REAL", "market_regime": "TEXT",
         "dividend_cash": "REAL NOT NULL DEFAULT 0",
+        "slippage": "REAL",
+        "entry_fill_status": "TEXT",
+        "unfilled_quantity": "INTEGER",
+        "planned_average_volume": "REAL",
     }
     for column, data_type in migrations.items():
         if column not in existing_columns:
@@ -77,27 +111,99 @@ def _connect(path=DB_PATH):
         amount REAL NOT NULL, credited_at TEXT DEFAULT CURRENT_TIMESTAMP,
         UNIQUE(trade_id, dividend_action_id)
     )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS canonical_trade_ledger (
+        record_source TEXT NOT NULL, source_id TEXT NOT NULL,
+        ledger_id TEXT NOT NULL UNIQUE, record_json TEXT NOT NULL,
+        synced_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY(record_source, source_id)
+    )""")
     db.commit()
     return db
 
 
-def _legacy_risk_snapshot():
-    from risk_manager import (
-        MAX_AGGREGATE_OPEN_RISK, MAX_DEPLOYMENT, MAX_OPEN_POSITIONS,
-        MAX_POSITION_VALUE, MAX_RISK_PER_TRADE, TOTAL_CAPITAL,
-    )
+def _canonical_forward_record(row):
+    record = dict(row)
+    record["ledger_id"] = f"forward_paper:{row['id']}"
+    record["record_source"] = "forward_paper"
+    status = str(record.get("status", "")).upper()
+    if status == "CLOSED":
+        if record.get("net_pnl") is None:
+            record["accounting_basis"] = "NET_PNL_UNKNOWN"
+        elif record.get("slippage") is None:
+            record["accounting_basis"] = "NET_COSTS_SLIPPAGE_UNKNOWN"
+        else:
+            record["accounting_basis"] = "NET_AFTER_COSTS"
+        record["gross_pnl_before_costs"] = (
+            (float(record["exit_price"]) - float(record["entry_price"])) * int(record["quantity"])
+            + float(record.get("dividend_cash") or 0)
+            if record.get("exit_price") is not None and record.get("entry_price") is not None else None
+        )
+    elif status == "OPEN":
+        record["accounting_basis"] = "OPEN_UNREALIZED_ESTIMATE"
+        record["gross_pnl_before_costs"] = None
+    else:
+        record["accounting_basis"] = "NOT_REALIZED"
+        record["gross_pnl_before_costs"] = None
+    return record
+
+
+def sync_canonical_trade_ledger(legacy_records=(), db_path=DB_PATH):
+    """Additively project forward and legacy stores into one persistent read ledger."""
+    db = _connect(db_path)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        records = [_canonical_forward_record(dict(row)) for row in db.execute("SELECT * FROM forward_trades")]
+        records.extend(dict(row) for row in legacy_records)
+        for record in records:
+            source = str(record.get("record_source", ""))
+            if source not in {"forward_paper", "legacy_paper_trades", "legacy_portfolio_positions"}:
+                continue
+            if source == "forward_paper":
+                source_id = str(record["id"])
+            else:
+                source_id = str(record.get("id", "")).split(":", 1)[-1]
+            if not source_id:
+                continue
+            record["ledger_id"] = f"{source}:{source_id}"
+            payload = json.dumps(record, sort_keys=True, separators=(",", ":"), default=str)
+            db.execute("""INSERT INTO canonical_trade_ledger(record_source,source_id,ledger_id,record_json)
+                VALUES(?,?,?,?) ON CONFLICT(record_source,source_id) DO UPDATE SET
+                ledger_id=excluded.ledger_id,record_json=excluded.record_json,synced_at=CURRENT_TIMESTAMP""",
+                (source, source_id, record["ledger_id"], payload))
+        db.commit()
+        rows = db.execute("SELECT record_json FROM canonical_trade_ledger").fetchall()
+        normalized = [json.loads(row["record_json"]) for row in rows]
+        normalized.sort(key=lambda row: (row.get("signal_date") or "", row.get("ledger_id", "")), reverse=True)
+        return normalized
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _legacy_risk_snapshot(config=None):
+    if config is None:
+        from adaptive_risk import load_config
+        config = load_config()
     snapshot = {
         "version": LEGACY_RISK_PROFILE_VERSION,
-        "starting_capital": TOTAL_CAPITAL,
-        "max_deployment": MAX_DEPLOYMENT,
-        "max_positions": MAX_OPEN_POSITIONS,
-        "max_position_value": MAX_POSITION_VALUE,
-        "max_risk_per_trade": MAX_RISK_PER_TRADE,
-        "max_aggregate_open_risk": MAX_AGGREGATE_OPEN_RISK,
-        "slippage_bps_per_side": SLIPPAGE_BPS_PER_SIDE,
+        "starting_capital": config.starting_capital,
+        "max_deployment": config.max_deployment,
+        "max_positions": config.max_positions,
+        "max_position_value": config.max_position_value,
+        "max_risk_per_trade_pct": config.max_risk_per_trade_pct,
+        "max_aggregate_open_risk_pct": config.max_aggregate_open_risk_pct,
+        "daily_loss_limit_pct": config.daily_loss_limit_pct,
+        "max_drawdown_limit_pct": config.max_drawdown_limit_pct,
+        "max_entries_per_day": config.max_entries_per_day,
+        "minimum_net_reward_risk": config.minimum_net_reward_risk,
+        "minimum_holding_sessions": config.minimum_holding_sessions,
+        "maximum_holding_sessions": config.maximum_holding_sessions,
+        "slippage_bps_per_side": config.slippage_bps_per_side,
         "cost_method": "backtest_engine effective-dated statutory charges; brokerage assumed zero",
         "live_orders_enabled": False,
-        "manual_approval_required": True,
+        "manual_approval_required": False,
     }
     payload = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
     return snapshot, payload, hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -124,28 +230,54 @@ def set_risk_profile(profile, db_path=DB_PATH):
     return profile
 
 
+def log_risk_config_change(old_config, new_config, db_path=DB_PATH, source="local_settings"):
+    old_json = json.dumps(old_config, sort_keys=True, separators=(",", ":"))
+    new_json = json.dumps(new_config, sort_keys=True, separators=(",", ":"))
+    db = _connect(db_path)
+    try:
+        db.execute("INSERT INTO paper_risk_config_audit(old_config_json,new_config_json,source) VALUES(?,?,?)",
+                   (old_json, new_json, source))
+        db.commit()
+    finally:
+        db.close()
+
+
+def get_risk_config_audit(db_path=DB_PATH, limit=25):
+    db = _connect(db_path)
+    try:
+        rows = db.execute(
+            "SELECT changed_at,old_config_json,new_config_json,source FROM paper_risk_config_audit ORDER BY id DESC LIMIT ?",
+            (max(1, min(int(limit), 100)),),
+        ).fetchall()
+    finally:
+        db.close()
+    result = []
+    for row in rows:
+        old = json.loads(row["old_config_json"])
+        new = json.loads(row["new_config_json"])
+        result.append({
+            "changed_at": row["changed_at"], "source": row["source"],
+            "changes": {key: {"from": old.get(key), "to": new.get(key)}
+                        for key in sorted(set(old) | set(new)) if old.get(key) != new.get(key)},
+        })
+    return result
+
+
 def get_mode(db_path=DB_PATH):
     db = _connect(db_path)
     try:
         row = db.execute("SELECT value FROM paper_settings WHERE key='mode'").fetchone()
-        return row[0] if row else "ask"
+        return row[0] if row else "auto"
     finally:
         db.close()
 
 
 def set_mode(mode, db_path=DB_PATH):
-    if mode not in {"manual", "ask", "auto"}:
-        raise ValueError("Mode must be manual, ask, or auto")
+    if mode != "auto":
+        raise ValueError("Only automatic paper execution is supported")
     db = _connect(db_path)
     try:
         db.execute("INSERT OR REPLACE INTO paper_settings(key,value) VALUES('mode',?)", (mode,))
-        if mode == "manual":
-            db.execute("UPDATE forward_trades SET status='PENDING_APPROVAL' WHERE status='QUEUED'")
-        elif mode == "ask":
-            db.execute("UPDATE forward_trades SET status='PENDING_APPROVAL' WHERE status='QUEUED' AND confidence_pct < ?", (AUTO_CONFIDENCE_THRESHOLD,))
-            db.execute("UPDATE forward_trades SET status='QUEUED' WHERE status='PENDING_APPROVAL' AND confidence_pct >= ?", (AUTO_CONFIDENCE_THRESHOLD,))
-        else:
-            db.execute("UPDATE forward_trades SET status='QUEUED' WHERE status='PENDING_APPROVAL'")
         db.commit()
     finally:
         db.close()
@@ -153,13 +285,9 @@ def set_mode(mode, db_path=DB_PATH):
 
 
 def approve_signal(trade_id, db_path=DB_PATH):
-    db = _connect(db_path)
-    try:
-        cursor = db.execute("UPDATE forward_trades SET status='QUEUED' WHERE id=? AND status='PENDING_APPROVAL'", (trade_id,))
-        db.commit()
-        return cursor.rowcount == 1
-    finally:
-        db.close()
+    # Kept as a compatibility endpoint for old clients; execution is fully
+    # automatic for new qualified signals and legacy pending rows stay inert.
+    return False
 
 
 def _number(row, key):
@@ -197,6 +325,63 @@ def _adaptive_account_and_positions(db, config):
         "available_cash": max(0.0, equity - deployed),
         "aggregate_open_risk": aggregate_risk,
     }, positions
+
+
+def _paper_equity(db, config):
+    realized = float(db.execute(
+        "SELECT COALESCE(SUM(net_pnl),0) FROM forward_trades WHERE status='CLOSED'"
+    ).fetchone()[0] or 0)
+    unrealized = float(db.execute(
+        "SELECT COALESCE(SUM(unrealized_pnl),0) FROM forward_trades WHERE status='OPEN'"
+    ).fetchone()[0] or 0)
+    return float(config.starting_capital) + realized + unrealized
+
+
+def _paper_entry_gate(db, session_date, config):
+    """Return a dated, auditable stop reason before any simulated entry."""
+    session = str(session_date)
+    equity = _paper_equity(db, config)
+    prior = db.execute(
+        "SELECT equity FROM paper_equity_snapshots WHERE session_date < ? ORDER BY session_date DESC LIMIT 1",
+        (session,),
+    ).fetchone()
+    if prior:
+        daily_change = equity - float(prior[0])
+    else:
+        daily_realized = float(db.execute(
+            "SELECT COALESCE(SUM(net_pnl),0) FROM forward_trades WHERE status='CLOSED' AND exit_date=?",
+            (session,),
+        ).fetchone()[0] or 0)
+        daily_change = daily_realized + float(db.execute(
+            "SELECT COALESCE(SUM(unrealized_pnl),0) FROM forward_trades WHERE status='OPEN'"
+        ).fetchone()[0] or 0)
+
+    starting = float(config.starting_capital)
+    snapshots = [float(row[0]) for row in db.execute(
+        "SELECT equity FROM paper_equity_snapshots WHERE session_date < ?", (session,)
+    ).fetchall()]
+    closed_rows = db.execute(
+        "SELECT exit_date, net_pnl FROM forward_trades WHERE status='CLOSED' AND exit_date < ? ORDER BY exit_date,id",
+        (session,),
+    ).fetchall()
+    running = peak = starting
+    for row in closed_rows:
+        running += float(row[1] or 0)
+        peak = max(peak, running)
+    peak = max([peak, *snapshots])
+    drawdown_pct = max(0.0, (peak - equity) / peak * 100) if peak > 0 else 0.0
+    entries = int(db.execute(
+        "SELECT COUNT(*) FROM forward_trades WHERE entry_date=?", (session,)
+    ).fetchone()[0])
+
+    if drawdown_pct >= float(config.max_drawdown_limit_pct):
+        return f"MAX_DRAWDOWN_CIRCUIT_BREAKER ({drawdown_pct:.2f}% >= {config.max_drawdown_limit_pct:.2f}%)"
+    daily_limit = starting * float(config.daily_loss_limit_pct) / 100
+    if daily_change <= -daily_limit:
+        return f"DAILY_LOSS_LIMIT ({daily_change:.2f} <= -{daily_limit:.2f})"
+    if entries >= int(config.max_entries_per_day):
+        return f"MAX_ENTRIES_PER_DAY ({entries} >= {config.max_entries_per_day})"
+    return None
 
 
 def _adaptive_signal_plan(db, row, entry, stop):
@@ -276,22 +461,406 @@ def _next_nse_session(day):
     return candidate
 
 
-def _close_trade(db, trade, day, raw_price, reason):
-    slip = SLIPPAGE_BPS_PER_SIDE / 10_000
-    exit_price = float(raw_price) * (1 - slip)
-    entry_price = float(trade["entry_price"])
-    qty = int(trade["quantity"])
-    # Statutory NSE delivery charges, with no assumed broker brokerage.
+def _trade_risk_config(trade, fallback=None):
+    from adaptive_risk import AdaptiveRiskConfig, load_config
+    fallback = fallback or load_config()
+    try:
+        saved = json.loads(trade["risk_config_json"] or "{}")
+    except (TypeError, json.JSONDecodeError):
+        saved = {}
+    fields = AdaptiveRiskConfig.__dataclass_fields__
+    values = {name: getattr(fallback, name) for name in fields}
+    values.update({key: value for key, value in saved.items() if key in fields})
+    return AdaptiveRiskConfig(**values).validate()
+
+
+def _forward_trade_pnl(entry_price, quantity, entry_fees, raw_exit_price, day,
+                       trade_config, dividend_cash=0.0, apply_exit_slippage=True):
+    """Canonical forward-paper realized/open P&L after fees and modeled slippage."""
     from backtest_engine import BacktestConfig, _fee_rate
-    cfg = BacktestConfig(slippage_bps_per_side=SLIPPAGE_BPS_PER_SIDE)
-    exit_fees = exit_price * qty * _fee_rate(pd.Timestamp(day), "sell", cfg)
-    entry_fees = float(trade["fees"])
-    dividend_cash = float(trade.get("dividend_cash", 0) or 0)
-    net = (exit_price - entry_price) * qty - entry_fees - exit_fees + dividend_cash
+    cfg = BacktestConfig(slippage_bps_per_side=trade_config.slippage_bps_per_side)
+    slip = trade_config.slippage_bps_per_side / 10_000
+    raw_exit_price = float(raw_exit_price)
+    exit_price = raw_exit_price * (1 - slip if apply_exit_slippage else 1)
+    entry_price, quantity = float(entry_price), int(quantity)
+    entry_fees, dividend_cash = float(entry_fees), float(dividend_cash or 0)
+    # Statutory NSE delivery charges, with no assumed broker brokerage.
+    exit_fees = exit_price * quantity * _fee_rate(pd.Timestamp(day), "sell", cfg)
+    exit_slippage = raw_exit_price * quantity * slip if apply_exit_slippage else 0.0
+    gross = (exit_price - entry_price) * quantity + dividend_cash
+    net = gross - entry_fees - exit_fees
+    return {"exit_price": exit_price, "exit_fees": exit_fees,
+            "total_fees": entry_fees + exit_fees, "exit_slippage": exit_slippage,
+            "gross_pnl_before_costs": gross, "net_pnl": net}
+
+
+def _close_trade(db, trade, day, raw_price, reason, apply_exit_slippage=True):
+    trade_config = _trade_risk_config(trade)
+    pnl = _forward_trade_pnl(trade["entry_price"], trade["quantity"], trade["fees"], raw_price,
+                             day, trade_config, trade.get("dividend_cash", 0), apply_exit_slippage)
+    prior_slippage = trade.get("slippage")
+    slippage_total = (float(prior_slippage) + pnl["exit_slippage"]) if prior_slippage is not None else None
     db.execute("""UPDATE forward_trades SET status='CLOSED', exit_date=?, exit_price=?,
-        exit_reason=?, fees=?, net_pnl=?, holding_sessions=?, dividend_cash=? WHERE id=?""",
-        (str(day), round(exit_price, 4), reason, round(entry_fees + exit_fees, 2),
-         round(net, 2), int(trade["holding_sessions"]), round(dividend_cash, 2), trade["id"]))
+        exit_reason=?, fees=?, slippage=?, net_pnl=?, holding_sessions=?, dividend_cash=? WHERE id=?""",
+        (str(day), round(pnl["exit_price"], 4), reason, round(pnl["total_fees"], 2), round(slippage_total, 2) if slippage_total is not None else None,
+         round(pnl["net_pnl"], 2), int(trade["holding_sessions"]), round(float(trade.get("dividend_cash", 0) or 0), 2), trade["id"]))
+
+
+def _resolve_quote_entry_observations(db, processed_session):
+    """Resolve tick observations only after the daily-bar execution pass finishes."""
+    db.execute("""UPDATE quote_entry_trigger_events SET fill_status=CASE
+            WHEN EXISTS (SELECT 1 FROM forward_trades t WHERE t.id=quote_entry_trigger_events.trade_id
+                         AND t.status IN ('OPEN','CLOSED')) THEN 'DAILY_BAR_FILL_CONFIRMED'
+            ELSE 'DAILY_BAR_FILL_REJECTED' END
+        WHERE fill_status='DAILY_BAR_FILL_PENDING'
+          AND trade_id IN (SELECT id FROM forward_trades WHERE signal_date<? AND status<>'QUEUED')""",
+        (str(processed_session),))
+
+
+def process_live_quote_observation(observation, db_path=DB_PATH, now_utc=None):
+    """Observe queued entry-limit touches and close open positions from fresh Kite quotes."""
+    if not isinstance(observation, dict) or observation.get("source") != "kite_connect_websocket":
+        return []
+    try:
+        received = datetime.fromisoformat(observation["received_at_utc"].replace("Z", "+00:00"))
+        stamp_value = observation.get("exchange_timestamp") or observation["received_at_utc"]
+        stamp = datetime.fromisoformat(stamp_value.replace("Z", "+00:00"))
+        price = float(observation["last_price"])
+    except (KeyError, TypeError, ValueError):
+        return []
+    now = now_utc or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    age = (now.astimezone(timezone.utc) - received.astimezone(timezone.utc)).total_seconds()
+    local = stamp.astimezone(IST)
+    if age < 0 or age > 30 or not math.isfinite(price) or price <= 0:
+        return []
+    if not is_nse_trading_day(local.date()) or not (time(9, 15) <= local.time().replace(tzinfo=None) <= time(15, 30)):
+        return []
+    symbol = str(observation.get("symbol", "")).strip().upper()
+    if not symbol:
+        return []
+    db = _connect(db_path)
+    closed = []
+    opened = []
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        entry_monitor_enabled = False
+        try:
+            from adaptive_risk import load_config
+            entry_monitor_enabled = load_config().automatic_paper_trading_enabled
+        except (OSError, TypeError, ValueError, json.JSONDecodeError):
+            pass
+        if entry_monitor_enabled:
+            queued = db.execute("SELECT * FROM forward_trades WHERE symbol=? AND status='QUEUED'", (symbol,)).fetchall()
+            for trade in queued:
+                try:
+                    is_entry_session = _next_nse_session(pd.Timestamp(trade["signal_date"]).date()) == local.date()
+                    reference = float(trade["reference_close"])
+                    stop = float(trade["stop_loss"])
+                    target = float(trade["target_price"])
+                except (TypeError, ValueError):
+                    continue
+                if (is_entry_session and stop < price <= reference and price < target):
+                    event = db.execute("""INSERT OR IGNORE INTO quote_entry_trigger_events
+                        (trade_id,symbol,observed_at_utc,observed_price,entry_limit,trigger,fill_status,source)
+                        VALUES(?,?,?,?,?,'ENTRY_LIMIT_TOUCHED','PAPER_FILL_PENDING',?)""",
+                        (trade["id"], symbol, stamp.astimezone(timezone.utc).isoformat(), price,
+                         reference, observation["source"]))
+                    if event.rowcount != 1:
+                        continue
+                    trade = dict(trade)
+                    config = _trade_risk_config(trade)
+                    rejection = _paper_entry_gate(db, local.date().isoformat(), config)
+                    average_volume = _number(trade, "planned_average_volume")
+                    if rejection:
+                        reason = rejection
+                    elif average_volume is None or average_volume <= 0:
+                        reason = "NO_SIGNAL_VOLUME_PROVENANCE"
+                    else:
+                        reason = None
+                    from backtest_engine import BacktestConfig, _fee_rate
+                    from trade_economics import calculate_net_reward_risk_for_fill
+                    slip = config.slippage_bps_per_side / 10_000
+                    fill = min(price * (1 + slip), reference)
+                    if not reason and not stop < fill < target:
+                        reason = "LIVE_FILL_OUTSIDE_STOP_TARGET"
+                    economics = calculate_net_reward_risk_for_fill(
+                        fill, stop, target, local.date().isoformat(),
+                        BacktestConfig(slippage_bps_per_side=config.slippage_bps_per_side))
+                    if not reason and (economics is None or economics["reward_risk"] < config.minimum_net_reward_risk):
+                        reason = "LIVE_FILL_NET_REWARD_RISK_BELOW_MINIMUM"
+                    open_rows = db.execute("SELECT * FROM forward_trades WHERE status='OPEN'").fetchall()
+                    deployed = sum(float(item["entry_price"]) * int(item["quantity"]) for item in open_rows)
+                    aggregate_risk = sum(float(item["actual_risk"] or max(0.0,
+                        (float(item["entry_price"]) - float(item["stop_loss"])) * int(item["quantity"]))) for item in open_rows)
+                    buy_rate = _fee_rate(pd.Timestamp(local.date()), "buy",
+                                         BacktestConfig(slippage_bps_per_side=config.slippage_bps_per_side))
+                    sell_rate = _fee_rate(pd.Timestamp(local.date()), "sell",
+                                          BacktestConfig(slippage_bps_per_side=config.slippage_bps_per_side))
+                    risk_per_share = fill * (1 + buy_rate) - stop * (1 - slip) * (1 - sell_rate)
+                    risk_budget = float(trade.get("risk_budget") or config.starting_capital * config.max_risk_per_trade_pct / 100)
+                    risk_per_share = max(0.0, risk_per_share)
+                    risk_cap = int(risk_budget // risk_per_share) if risk_per_share > 0 else 0
+                    deployment_room = min(config.max_deployment, config.starting_capital) - deployed
+                    allocation_cap = int(max(0.0, deployment_room) // (fill * (1 + buy_rate)))
+                    volume_cap = int(average_volume * config.maximum_volume_participation_pct / 100)
+                    quantity = min(int(trade.get("planned_quantity") or 0), risk_cap, allocation_cap, volume_cap)
+                    quantity = min(quantity, int(config.max_position_value // (fill * (1 + buy_rate))))
+                    actual_risk = risk_per_share * quantity
+                    aggregate_cap = config.starting_capital * config.max_aggregate_open_risk_pct / 100
+                    if not reason and (quantity < 1 or len(open_rows) >= config.max_positions):
+                        reason = "RISK_OR_POSITION_CAP"
+                    if not reason and (actual_risk > risk_budget + 1e-9 or aggregate_risk + actual_risk > aggregate_cap + 1e-9):
+                        reason = "AGGREGATE_OR_TRADE_RISK_CAP"
+                    if not reason and trade.get("risk_profile_version") == "adaptive_risk_v1":
+                        from adaptive_risk import calculate_actual_fill_risk
+                        checked = calculate_actual_fill_risk(fill, stop, quantity, risk_budget, config)
+                        if not checked.get("allowed_to_open"):
+                            reason = checked.get("reason") or "ADAPTIVE_FILL_RISK_REJECTED"
+                    if reason:
+                        db.execute("UPDATE forward_trades SET status='CANCELLED',exit_reason=? WHERE id=?",
+                                   (reason, trade["id"]))
+                        db.execute("UPDATE quote_entry_trigger_events SET fill_status='PAPER_FILL_REJECTED' WHERE trade_id=?",
+                                   (trade["id"],))
+                    else:
+                        fee = fill * quantity * buy_rate
+                        entry_slippage = max(0.0, fill - price) * quantity
+                        pnl = _forward_trade_pnl(fill, quantity, fee, price, local.date().isoformat(), config)
+                        planned = int(trade.get("planned_quantity") or quantity)
+                        fill_status = "LIVE_PARTIAL" if quantity < planned else "LIVE_FULL"
+                        db.execute("""UPDATE forward_trades SET status='OPEN',quantity=?,entry_fill_status=?,
+                            unfilled_quantity=?,entry_date=?,entry_price=?,fees=?,slippage=?,mark_price=?,
+                            unrealized_pnl=?,holding_sessions=0,actual_risk=?,risk_budget=? WHERE id=?""",
+                            (quantity, fill_status, max(0, planned - quantity), local.date().isoformat(),
+                             round(fill, 4), round(fee, 2), round(entry_slippage, 2), round(pnl["exit_price"], 4),
+                             round(pnl["net_pnl"], 2), round(actual_risk, 2), round(risk_budget, 2), trade["id"]))
+                        db.execute("""UPDATE quote_entry_trigger_events SET fill_status='LIVE_FILL_CONFIRMED',
+                            assumed_fill_price=?,filled_quantity=? WHERE trade_id=?""",
+                            (round(fill, 4), quantity, trade["id"]))
+                        opened.append({"trade_id": trade["id"], "symbol": symbol, "fill_price": round(fill, 4),
+                                       "quantity": quantity, "entry_timestamp": stamp.isoformat()})
+        trades = db.execute("SELECT * FROM forward_trades WHERE symbol=? AND status='OPEN'", (symbol,)).fetchall()
+        for trade in trades:
+            trade_config = _trade_risk_config(dict(trade))
+            mark = _forward_trade_pnl(trade["entry_price"], trade["quantity"], trade["fees"],
+                                      price, local.date().isoformat(), trade_config,
+                                      trade["dividend_cash"])
+            db.execute("UPDATE forward_trades SET mark_price=?,unrealized_pnl=? WHERE id=?",
+                       (round(mark["exit_price"], 4), round(mark["net_pnl"], 2), trade["id"]))
+            trigger = "STOP" if price <= float(trade["stop_loss"]) else "TARGET" if price >= float(trade["target_price"]) else None
+            if trigger is None:
+                continue
+            fill = price if trigger == "STOP" else float(trade["target_price"])
+            reason = f"KITE_QUOTE_{trigger}_SIMULATED"
+            _close_trade(db, dict(trade), local.date().isoformat(), fill, reason,
+                         apply_exit_slippage=(trigger == "STOP"))
+            db.execute("""INSERT INTO quote_trigger_events
+                (trade_id,symbol,observed_at_utc,observed_price,trigger,assumed_fill_price,source)
+                VALUES(?,?,?,?,?,?,?)""", (trade["id"], symbol, stamp.astimezone(timezone.utc).isoformat(), price, trigger, fill, observation["source"]))
+            closed.append({"trade_id": trade["id"], "symbol": symbol, "trigger": trigger, "assumed_fill_price": fill})
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+    if closed or opened:
+        sync_canonical_trade_ledger(db_path=db_path)
+    return closed + opened
+
+
+def process_live_setup_entry(observation, candidate, db_path=DB_PATH, now_utc=None):
+    """Open a paper position from a completed live-confirmed daily setup once."""
+    from breakout_analyzer import MAX_EXTENSION_PCT
+    if (not isinstance(observation, dict) or observation.get("source") != "kite_connect_websocket"
+            or not isinstance(candidate, dict) or candidate.get("live_status") != "BREAKOUT_CONFIRMED"):
+        return {"status": "NOT_TRIGGERED", "orders_placed": False}
+    try:
+        received = datetime.fromisoformat(str(observation["received_at_utc"]).replace("Z", "+00:00"))
+        stamp_value = observation.get("exchange_timestamp") or observation["received_at_utc"]
+        stamp = datetime.fromisoformat(str(stamp_value).replace("Z", "+00:00"))
+        price = float(observation["last_price"])
+        signal_day = date.fromisoformat(str(candidate["analysis_date"]))
+        stop = float(candidate["stop_loss"])
+        target = float(candidate["target_price"])
+        trigger_price = float(candidate["breakout_level"])
+        pivot = float(candidate.get("pivot_price") or trigger_price)
+    except (KeyError, TypeError, ValueError):
+        return {"status": "INVALID_LIVE_SIGNAL", "orders_placed": False}
+    now = now_utc or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    stamp = stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp.astimezone(timezone.utc)
+    received = received.replace(tzinfo=timezone.utc) if received.tzinfo is None else received.astimezone(timezone.utc)
+    age = (now.astimezone(timezone.utc) - received).total_seconds()
+    local = stamp.astimezone(IST)
+    if (age < 0 or age > 30 or not is_nse_trading_day(local.date())
+            or not (time(9, 15) <= local.time().replace(tzinfo=None) <= time(15, 30))
+            or _next_nse_session(signal_day) != local.date()):
+        return {"status": "STALE_OR_OUT_OF_SESSION", "orders_placed": False}
+    symbol = str(candidate.get("symbol", "")).strip().upper()
+    if not symbol or price <= stop or price >= target or price < trigger_price:
+        return {"status": "ENTRY_NO_LONGER_VALID", "orders_placed": False}
+
+    from adaptive_risk import load_config
+    from backtest_engine import BacktestConfig, _fee_rate
+    from trade_economics import calculate_net_reward_risk_for_fill, calculate_trade_plan
+
+    paper_config = load_config()
+    if not paper_config.automatic_paper_trading_enabled:
+        return {"status": "AUTOMATIC_PAPER_DISABLED", "orders_placed": False}
+    slip = paper_config.slippage_bps_per_side / 10_000
+    fill = price * (1 + slip)
+    if fill > pivot * (1 + MAX_EXTENSION_PCT / 100) or not stop < fill < target:
+        return {"status": "ENTRY_NO_LONGER_VALID", "orders_placed": False}
+
+    db = _connect(db_path)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT 1 FROM forward_trades WHERE symbol=? AND signal_date=?",
+                      (symbol, str(signal_day))).fetchone():
+            db.rollback()
+            return {"status": "DUPLICATE_SIGNAL", "orders_placed": False}
+        breaker = _paper_entry_gate(db, local.date().isoformat(), paper_config)
+        if breaker:
+            db.rollback()
+            return {"status": "RISK_REJECTED", "reason": breaker, "orders_placed": False}
+        profile_row = db.execute("SELECT value FROM paper_settings WHERE key='risk_profile'").fetchone()
+        profile = profile_row[0] if profile_row else LEGACY_RISK_PROFILE_VERSION
+        row = dict(candidate)
+        row["candidate_status"] = "BREAKOUT_CONFIRMED"
+        row["breakout_confirmed"] = "True"
+        row["entry_reference"] = str(fill)
+        row["latest_price"] = str(candidate.get("latest_price") or fill)
+        row["analysis_date"] = str(signal_day)
+        entry_plan = calculate_trade_plan(
+            fill, stop, target, local.date().isoformat(), "BREAKOUT_CONFIRMED",
+            risk_budget=paper_config.starting_capital * paper_config.max_risk_per_trade_pct / 100,
+            position_value_limit=paper_config.max_position_value,
+            minimum_net_reward_risk=paper_config.minimum_net_reward_risk,
+            slippage_bps_per_side=paper_config.slippage_bps_per_side,
+        )
+        economics = calculate_net_reward_risk_for_fill(fill, stop, target, local.date().isoformat(),
+                                                        BacktestConfig(slippage_bps_per_side=slip * 10_000))
+        if not entry_plan["eligible_for_paper"] or economics is None:
+            db.rollback()
+            return {"status": "RISK_REJECTED", "reason": "Live fill fails sizing or net reward-to-risk checks", "orders_placed": False}
+        rs = _number(row, "relative_strength") or 0.0
+        confidence = _number(row, "confidence_pct") or 0.0
+        sector = str(row.get("sector_classification") or "") or None
+        industry = str(row.get("industry") or "") or None
+        correlation_group = str(row.get("correlation_group") or "") or None
+        correlation_method = str(row.get("correlation_method") or "") or None
+        quality = _number(row, "setup_quality_score")
+        market_regime = str(row.get("market_regime") or "") or None
+        feature_json = str(row.get("feature_snapshot_json") or "{}")
+        try:
+            feature_snapshot = json.loads(feature_json)
+        except (TypeError, json.JSONDecodeError):
+            feature_snapshot = {}
+        research = feature_snapshot.get("research_features") or {}
+        breakout = research.get("breakout_features") or {}
+        average_volume = _number(breakout, "average_daily_volume_20d")
+        if average_volume is None or average_volume <= 0:
+            db.rollback()
+            return {"status": "RISK_REJECTED", "reason": "Historical volume provenance is missing", "orders_placed": False}
+
+        quantity = int(entry_plan["planned_quantity"])
+        risk_budget = float(entry_plan["risk_budget"])
+        risk_tier = "FIXED_LEGACY"
+        profile_status = "LIVE_CONFIRMATION_AUTO_PAPER"
+        risk_snapshot, risk_json, risk_hash = _legacy_risk_snapshot(paper_config)
+        selected_target = target
+        if profile == "adaptive_risk_v1":
+            plan, adaptive_candidate, adaptive_config, _account = _adaptive_signal_plan(db, row, fill, stop)
+            if not plan.get("approved"):
+                db.rollback()
+                return {"status": "RISK_REJECTED", "reason": plan.get("reason"), "orders_placed": False}
+            quantity = int(plan["quantity"])
+            risk_budget = float(plan["risk_budget"])
+            risk_tier = plan["risk_tier"]
+            profile_status = "ADAPTIVE_LIVE_AUTO_PAPER"
+            selected_target = float(plan["target_price"])
+            sector = adaptive_candidate["sector"]
+            correlation_group = adaptive_candidate["correlation_group"]
+            risk_json = json.dumps(plan["risk_config"], sort_keys=True, separators=(",", ":"))
+            risk_hash = plan["risk_config_sha256"]
+
+        try:
+            live_volume = float(observation["volume"]) if observation.get("volume") is not None else None
+        except (TypeError, ValueError):
+            live_volume = None
+        volume_cap = max(0, int(average_volume * paper_config.maximum_volume_participation_pct / 100))
+        quantity = min(quantity, volume_cap)
+        open_rows = db.execute("SELECT * FROM forward_trades WHERE status='OPEN'").fetchall()
+        deployed = sum(float(item["entry_price"]) * int(item["quantity"]) for item in open_rows)
+        if (quantity < 1 or len(open_rows) >= paper_config.max_positions
+                or deployed + fill * quantity > min(paper_config.max_deployment, paper_config.starting_capital) + 1e-9):
+            db.rollback()
+            return {"status": "RISK_REJECTED", "reason": "Position, volume, or deployment cap", "orders_placed": False}
+        if live_volume is not None and live_volume <= 0:
+            db.rollback()
+            return {"status": "RISK_REJECTED", "reason": "Live traded volume is unavailable", "orders_placed": False}
+        trade_config = paper_config
+        risk = calculate_net_reward_risk_for_fill(fill, stop, selected_target,
+                                                   local.date().isoformat(),
+                                                   BacktestConfig(slippage_bps_per_side=trade_config.slippage_bps_per_side))
+        if risk is None or risk["reward_risk"] < trade_config.minimum_net_reward_risk:
+            db.rollback()
+            return {"status": "RISK_REJECTED", "reason": "Actual entry no longer meets minimum net R:R", "orders_placed": False}
+        buy_rate = _fee_rate(pd.Timestamp(local.date()), "buy", BacktestConfig(slippage_bps_per_side=trade_config.slippage_bps_per_side))
+        sell_rate = _fee_rate(pd.Timestamp(local.date()), "sell", BacktestConfig(slippage_bps_per_side=trade_config.slippage_bps_per_side))
+        per_share_risk = fill * (1 + buy_rate) - stop * (1 - slip) * (1 - sell_rate)
+        actual_risk = per_share_risk * quantity
+        aggregate_risk = sum(float(item["actual_risk"] or 0) for item in open_rows)
+        aggregate_cap = trade_config.starting_capital * trade_config.max_aggregate_open_risk_pct / 100
+        if actual_risk > risk_budget + 1e-9 or aggregate_risk + actual_risk > aggregate_cap + 1e-9:
+            db.rollback()
+            return {"status": "RISK_REJECTED", "reason": "Per-trade or aggregate open-risk cap", "orders_placed": False}
+        entry_fee = fill * quantity * buy_rate
+        entry_slippage = max(0.0, fill - price) * quantity
+        mark = _forward_trade_pnl(fill, quantity, entry_fee, price, local.date().isoformat(), paper_config)
+        planned_quantity = int(entry_plan["planned_quantity"])
+        fill_status = "LIVE_PARTIAL" if quantity < planned_quantity else "LIVE_FULL"
+        unfilled_quantity = max(0, planned_quantity - quantity)
+        cursor = db.execute(f"""INSERT OR IGNORE INTO forward_trades
+            (symbol,signal_date,signal_rank,confidence_pct,reference_close,stop_loss,target_price,
+             status,quantity,planned_quantity,entry_fill_status,unfilled_quantity,planned_average_volume,
+             entry_date,entry_price,fees,slippage,mark_price,unrealized_pnl,holding_sessions,
+             strategy_version,risk_profile_version,risk_profile_status,risk_tier,risk_budget,planned_risk,
+             actual_risk,risk_config_json,risk_config_sha256,feature_snapshot_json,sector,industry,
+             correlation_group,correlation_method,setup_quality_score,market_regime)
+            VALUES({','.join(['?'] * 7 + ["'OPEN'"] + ['?'] * 28)})""",
+            (symbol, str(signal_day), _number(row, "relative_strength") or 0,
+             _number(row, "confidence_pct") or 0, _number(row, "latest_price") or fill,
+             stop, selected_target, quantity, planned_quantity, fill_status, unfilled_quantity, average_volume,
+             local.date().isoformat(), round(fill, 4), round(entry_fee, 2), round(entry_slippage, 2),
+             round(mark["exit_price"], 4), round(mark["net_pnl"], 2), 0,
+             "baseline_v1", profile, profile_status, risk_tier, risk_budget, round(actual_risk, 2),
+             round(actual_risk, 2), risk_json, risk_hash, feature_json, sector, industry,
+             correlation_group, correlation_method, quality, market_regime))
+        if cursor.rowcount != 1:
+            db.rollback()
+            return {"status": "DUPLICATE_SIGNAL", "orders_placed": False}
+        trade_id = int(cursor.lastrowid)
+        db.execute("""INSERT OR REPLACE INTO quote_entry_trigger_events
+            (trade_id,symbol,observed_at_utc,observed_price,entry_limit,trigger,fill_status,source,assumed_fill_price,filled_quantity)
+            VALUES(?,?,?,?,?,'LIVE_BREAKOUT_MARKETABLE_FILL','LIVE_FILL_CONFIRMED',?,?,?)""",
+            (trade_id, symbol, stamp.isoformat(), price,
+             round(pivot * (1 + MAX_EXTENSION_PCT / 100), 4), observation["source"], round(fill, 4), quantity))
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+    sync_canonical_trade_ledger(db_path=db_path)
+    return {"status": "PAPER_ENTRY_FILLED", "trade_id": trade_id, "symbol": symbol,
+            "entry_price": round(fill, 4), "quantity": quantity, "entry_timestamp": stamp.isoformat(),
+            "orders_placed": False}
 
 
 def _credit_ex_date_dividends(db, ex_date):
@@ -337,6 +906,8 @@ def process_fresh_scan(results_file, expected_session, metadata_file=None, db_pa
 
     db = _connect(db_path)
     try:
+        from adaptive_risk import load_config
+        paper_risk_config = load_config()
         # Serialize check, book advancement, and session marker as one write transaction.
         db.execute("BEGIN IMMEDIATE")
         if db.execute("SELECT 1 FROM paper_sessions WHERE session_date=?", (expected,)).fetchone():
@@ -347,6 +918,7 @@ def process_fresh_scan(results_file, expected_session, metadata_file=None, db_pa
         dividend_credit_count, dividend_credit_amount = _credit_ex_date_dividends(db, expected)
         open_trades = db.execute("SELECT * FROM forward_trades WHERE status='OPEN'").fetchall()
         for trade in open_trades:
+            position_config = _trade_risk_config(trade, paper_risk_config)
             bar = _session_bar(trade["symbol"], expected)
             op, hi, lo, cl = map(float, (bar["Open"], bar["High"], bar["Low"], bar["Close"]))
             stop, target = float(trade["stop_loss"]), float(trade["target_price"])
@@ -362,58 +934,79 @@ def process_fresh_scan(results_file, expected_session, metadata_file=None, db_pa
                 reason, price = "STOP", stop
             elif hi >= target:
                 reason, price = "TARGET", target
-            elif sessions_held >= 20:
-                reason, price = "TIME_EXIT_20_SESSIONS", cl
-            mark = cl * (1 - SLIPPAGE_BPS_PER_SIDE / 10_000)
-            from backtest_engine import BacktestConfig, _fee_rate
-            cfg = BacktestConfig(slippage_bps_per_side=SLIPPAGE_BPS_PER_SIDE)
-            estimated_sell_fee = mark * int(trade["quantity"]) * _fee_rate(pd.Timestamp(expected), "sell", cfg)
-            unrealized = ((mark - float(trade["entry_price"])) * int(trade["quantity"])
-                          - float(trade["fees"]) - estimated_sell_fee + float(trade["dividend_cash"] or 0))
+            else:
+                maximum_holding = position_config.maximum_holding_sessions
+                if sessions_held >= maximum_holding:
+                    reason, price = f"TIME_EXIT_{maximum_holding}_SESSIONS", cl
+            pnl = _forward_trade_pnl(trade["entry_price"], trade["quantity"], trade["fees"], cl,
+                                     expected, position_config, trade["dividend_cash"])
+            mark, unrealized = pnl["exit_price"], pnl["net_pnl"]
             db.execute("UPDATE forward_trades SET holding_sessions=?,mark_price=?,unrealized_pnl=? WHERE id=?",
                        (sessions_held, round(mark, 4), round(unrealized, 2), trade["id"]))
             if reason:
                 trade = dict(trade)
                 trade["holding_sessions"] = sessions_held
-                _close_trade(db, trade, expected, price, reason)
+                _close_trade(db, trade, expected, price, reason,
+                             apply_exit_slippage=not reason.startswith("TARGET"))
                 closed += 1
 
         # Execute prior-session confirmed signals at today's open. Rank high RS first.
-        queued = db.execute("SELECT * FROM forward_trades WHERE status='QUEUED' AND signal_date<? ORDER BY signal_rank DESC, symbol", (expected,)).fetchall()
+        queued = (db.execute("SELECT * FROM forward_trades WHERE status='QUEUED' AND signal_date<? ORDER BY signal_rank DESC, symbol", (expected,)).fetchall()
+                  if paper_risk_config.automatic_paper_trading_enabled else [])
         active = db.execute("SELECT * FROM forward_trades WHERE status='OPEN'").fetchall()
         deployed = sum(float(t["entry_price"]) * int(t["quantity"]) for t in active)
         aggregate_risk = sum(float(t["actual_risk"] or max(0.0, (float(t["entry_price"]) - float(t["stop_loss"])) * int(t["quantity"]))) for t in active)
+        circuit_breaker = None
         for trade in queued:
+            circuit_breaker = _paper_entry_gate(db, expected, paper_risk_config)
+            if circuit_breaker:
+                db.execute("UPDATE forward_trades SET status='CANCELLED',exit_reason=? WHERE id=?",
+                           (circuit_breaker, trade["id"]))
+                continue
             signal_day = pd.Timestamp(trade["signal_date"]).date()
             if _next_nse_session(signal_day).isoformat() != expected:
                 db.execute("UPDATE forward_trades SET status='CANCELLED', exit_reason='MISSED_NEXT_SESSION_ENTRY' WHERE id=?", (trade["id"],))
                 continue
             bar = _session_bar(trade["symbol"], expected)
-            op = float(bar["Open"])
-            entry = op * (1 + SLIPPAGE_BPS_PER_SIDE / 10_000)
+            op, high, low = float(bar["Open"]), float(bar["High"]), float(bar["Low"])
             ref, stop = float(trade["reference_close"]), float(trade["stop_loss"])
             target = float(trade["target_price"])
+            # The queued signal is a buy limit at its reference price, valid
+            # for the next NSE session only. Daily OHLC can establish a touch,
+            # but cannot establish intraday execution order or queue position.
+            if op > ref and low > ref:
+                db.execute("UPDATE forward_trades SET status='CANCELLED',exit_reason='NO_ENTRY_LIMIT_TOUCH' WHERE id=?",
+                           (trade["id"],))
+                continue
             adaptive = trade["risk_profile_version"] == "adaptive_risk_v1"
             adaptive_config = None
+            try:
+                trade_config = _trade_risk_config(trade, paper_risk_config)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                db.execute("UPDATE forward_trades SET status='CANCELLED', exit_reason='INVALID_SAVED_RISK_CONFIG' WHERE id=?", (trade["id"],))
+                continue
+            raw_entry = min(op, ref)
+            entry = min(raw_entry * (1 + trade_config.slippage_bps_per_side / 10_000), ref)
             if adaptive:
-                from adaptive_risk import AdaptiveRiskConfig, calculate_actual_fill_risk
-                try:
-                    saved_config = json.loads(trade["risk_config_json"] or "{}")
-                    saved_config.pop("version", None)
-                    adaptive_config = AdaptiveRiskConfig(**saved_config).validate()
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    db.execute("UPDATE forward_trades SET status='CANCELLED', exit_reason='INVALID_SAVED_RISK_CONFIG' WHERE id=?", (trade["id"],))
-                    continue
-            max_positions = adaptive_config.max_positions if adaptive_config else MAX_OPEN_POSITIONS
-            if entry > ref * 1.05 or entry <= stop or entry >= target or len(active) >= max_positions:
+                from adaptive_risk import calculate_actual_fill_risk
+                adaptive_config = trade_config
+            max_positions = trade_config.max_positions
+            if entry <= stop or entry >= target or len(active) >= max_positions:
                 db.execute("UPDATE forward_trades SET status='CANCELLED', exit_reason=? WHERE id=?",
                            ("GAP_OR_CAPACITY_RULE", trade["id"]))
                 continue
             from backtest_engine import BacktestConfig, _fee_rate
-            cfg = BacktestConfig(slippage_bps_per_side=SLIPPAGE_BPS_PER_SIDE)
+            cfg = BacktestConfig(slippage_bps_per_side=trade_config.slippage_bps_per_side)
+            net_economics = calculate_net_reward_risk_for_fill(entry, stop, target, expected, cfg)
+            minimum_net_rr = trade_config.minimum_net_reward_risk
+            if net_economics is None or net_economics["reward_risk"] < minimum_net_rr:
+                db.execute("UPDATE forward_trades SET status='CANCELLED',actual_risk=?,exit_reason='NET_REWARD_RISK_BELOW_MINIMUM' WHERE id=?",
+                           (round(net_economics["risk_per_share"] * int(trade["planned_quantity"]), 2)
+                            if net_economics else None, trade["id"]))
+                continue
             buy_fee_rate = _fee_rate(pd.Timestamp(expected), "buy", cfg)
             sell_fee_rate = _fee_rate(pd.Timestamp(expected), "sell", cfg)
-            expected_stop = stop * (1 - SLIPPAGE_BPS_PER_SIDE / 10_000)
+            expected_stop = stop * (1 - trade_config.slippage_bps_per_side / 10_000)
             risk_per_share = entry * (1 + buy_fee_rate) - expected_stop * (1 - sell_fee_rate)
             if adaptive:
                 qty = int(trade["planned_quantity"])
@@ -442,22 +1035,41 @@ def process_fresh_scan(results_file, expected_session, metadata_file=None, db_pa
                     continue
                 risk_per_share = actual_risk / qty
             else:
-                room = min(MAX_POSITION_VALUE, MAX_DEPLOYMENT - deployed)
-                remaining_risk = max(0.0, MAX_AGGREGATE_OPEN_RISK - aggregate_risk)
-                risk_budget = min(MAX_RISK_PER_TRADE, remaining_risk)
+                room = min(trade_config.max_position_value,
+                           trade_config.max_deployment - deployed,
+                           trade_config.starting_capital - deployed)
+                aggregate_cap = trade_config.starting_capital * trade_config.max_aggregate_open_risk_pct / 100
+                remaining_risk = max(0.0, aggregate_cap - aggregate_risk)
+                risk_budget = min(trade_config.starting_capital * trade_config.max_risk_per_trade_pct / 100,
+                                  remaining_risk)
                 qty = min(int(risk_budget // risk_per_share), int(room // (entry * (1 + buy_fee_rate))))
             if qty < 1:
                 db.execute("UPDATE forward_trades SET status='CANCELLED', exit_reason='RISK_OR_CAPITAL_CAP' WHERE id=?", (trade["id"],))
                 continue
+            planned_qty = int(trade["planned_quantity"])
+            average_volume = max(0.0, float(trade["planned_average_volume"] or 0))
+            if average_volume <= 0:
+                db.execute("UPDATE forward_trades SET status='CANCELLED', exit_reason='NO_SIGNAL_VOLUME_PROVENANCE' WHERE id=?", (trade["id"],))
+                continue
+            # Daily-bar simulator assumes executable session capacity up to
+            # the configured fraction of the signal-date 20-session ADV.
+            # It never uses the entry session's final volume to decide an open fill.
+            volume_cap = int(average_volume * trade_config.maximum_volume_participation_pct / 100)
+            qty = min(qty, volume_cap)
+            if qty < 1:
+                db.execute("UPDATE forward_trades SET status='CANCELLED', exit_reason='NO_EXECUTABLE_VOLUME' WHERE id=?", (trade["id"],))
+                continue
+            fill_status = "PARTIAL" if qty < planned_qty else "FULL"
+            unfilled_quantity = max(0, planned_qty - qty)
             fee = entry * qty * buy_fee_rate
+            entry_slippage = max(0.0, entry - raw_entry) * qty
             close = float(bar["Close"])
-            mark = close * (1 - SLIPPAGE_BPS_PER_SIDE / 10_000)
-            estimated_sell_fee = mark * qty * sell_fee_rate
-            unrealized = (mark - entry) * qty - fee - estimated_sell_fee + float(trade["dividend_cash"] or 0)
+            pnl = _forward_trade_pnl(entry, qty, fee, close, expected, trade_config, trade["dividend_cash"])
+            mark, unrealized = pnl["exit_price"], pnl["net_pnl"]
             actual_risk = qty * risk_per_share
-            db.execute("""UPDATE forward_trades SET status='OPEN', quantity=?, entry_date=?, entry_price=?,
-                fees=?,mark_price=?,unrealized_pnl=?,holding_sessions=1,actual_risk=?,risk_budget=? WHERE id=?""",
-                       (qty, expected, round(entry, 4), round(fee, 2), round(mark, 4),
+            db.execute("""UPDATE forward_trades SET status='OPEN', quantity=?, entry_fill_status=?, unfilled_quantity=?, entry_date=?, entry_price=?,
+                fees=?,slippage=?,mark_price=?,unrealized_pnl=?,holding_sessions=1,actual_risk=?,risk_budget=? WHERE id=?""",
+                       (qty, fill_status, unfilled_quantity, expected, round(entry, 4), round(fee, 2), round(entry_slippage, 2), round(mark, 4),
                         round(unrealized, 2), round(actual_risk, 2), round(risk_budget, 2), trade["id"]))
             deployed += qty * entry + fee
             aggregate_risk += qty * risk_per_share
@@ -471,25 +1083,49 @@ def process_fresh_scan(results_file, expected_session, metadata_file=None, db_pa
                 exit_reason, exit_price = "STOP_BOTH_TOUCHED", stop
             elif lo <= stop:
                 exit_reason, exit_price = "STOP", stop
-            elif hi >= target:
+            elif hi >= target and op <= ref:
                 exit_reason, exit_price = "TARGET", target
             if exit_reason:
                 position = {"id": trade["id"], "entry_price": round(entry, 4), "quantity": qty,
-                            "fees": round(fee, 2), "holding_sessions": 1}
-                _close_trade(db, position, expected, exit_price, exit_reason)
+                            "fees": round(fee, 2), "slippage": round(entry_slippage, 2), "holding_sessions": 1}
+                _close_trade(db, position, expected, exit_price, exit_reason,
+                             apply_exit_slippage=not exit_reason.startswith("TARGET"))
                 closed += 1
+
+        _resolve_quote_entry_observations(db, expected)
 
         # Record only confirmed signals with their feature and selected risk profile.
         queued_count = rejected_count = 0
         profile_row = db.execute("SELECT value FROM paper_settings WHERE key='risk_profile'").fetchone()
         selected_risk_profile = profile_row[0] if profile_row else LEGACY_RISK_PROFILE_VERSION
         for row in rows:
+            if not paper_risk_config.automatic_paper_trading_enabled:
+                continue
             if row.get("candidate_status") != "BREAKOUT_CONFIRMED":
+                continue
+            if _csv_bool(row, "eligible_for_paper") is not True:
+                continue
+            circuit_breaker = _paper_entry_gate(db, expected, paper_risk_config)
+            if circuit_breaker:
+                rejected_count += 1
+                continue
+            rank = _number(row, "rank")
+            if rank is None or not 1 <= rank <= 10:
                 continue
             adjusted_entry, adjusted_stop, adjusted_target = (_number(row, k) for k in ("entry_reference", "stop_loss", "target_price"))
             rs = _number(row, "relative_strength") or 0.0
             confidence = _number(row, "confidence_pct") or 0.0
             if not adjusted_entry or not adjusted_stop or not adjusted_target:
+                continue
+            signal_plan = calculate_trade_plan(
+                adjusted_entry, adjusted_stop, adjusted_target,
+                row.get("analysis_date"), row.get("candidate_status"),
+                risk_budget=paper_risk_config.starting_capital * paper_risk_config.max_risk_per_trade_pct / 100,
+                position_value_limit=paper_risk_config.max_position_value,
+                minimum_net_reward_risk=paper_risk_config.minimum_net_reward_risk,
+                slippage_bps_per_side=paper_risk_config.slippage_bps_per_side,
+            )
+            if not signal_plan["eligible_for_paper"]:
                 continue
             raw_bar = _session_bar(row["symbol"], expected)
             adjusted_close = _number(row, "latest_price")
@@ -511,21 +1147,22 @@ def process_fresh_scan(results_file, expected_session, metadata_file=None, db_pa
                     "schema_version": 1, "strategy_version": "baseline_v1",
                     "snapshot_status": "FEATURE_SNAPSHOT_INVALID",
                 }
-            mode_row = db.execute("SELECT value FROM paper_settings WHERE key='mode'").fetchone()
-            mode = mode_row[0] if mode_row else "ask"
             sector = str(row.get("sector_classification") or "") or None
             industry = str(row.get("industry") or "") or None
             correlation_group = str(row.get("correlation_group") or "") or None
             correlation_method = str(row.get("correlation_method") or "") or None
             quality_score = _number(row, "setup_quality_score")
             market_regime = str(row.get("market_regime") or "") or None
+            research_features = feature_snapshot.get("research_features") or {}
+            breakout_features = research_features.get("breakout_features") or {}
+            planned_average_volume = _number(breakout_features, "average_daily_volume_20d")
             exit_reason = None
-            risk_budget = MAX_RISK_PER_TRADE
+            risk_budget = paper_risk_config.starting_capital * paper_risk_config.max_risk_per_trade_pct / 100
             risk_used_at_signal = 0.0
             risk_tier = "FIXED_LEGACY"
             if selected_risk_profile == "adaptive_risk_v1":
                 plan, adaptive_candidate, adaptive_config, _account = _adaptive_signal_plan(db, row, entry, stop)
-                status = "PENDING_APPROVAL" if plan["approved"] else "REJECTED_RISK"
+                status = "QUEUED" if plan["approved"] else "REJECTED_RISK"
                 target = adaptive_candidate.get("target_price") or baseline_target
                 planned_qty = int(plan.get("quantity", 0))
                 risk_tier = plan.get("risk_tier")
@@ -533,7 +1170,7 @@ def process_fresh_scan(results_file, expected_session, metadata_file=None, db_pa
                 risk_used_at_signal = float(plan.get("risk_per_share_including_costs", 0) or 0) * planned_qty
                 risk_config_json = json.dumps(plan["risk_config"], sort_keys=True, separators=(",", ":"))
                 risk_config_sha256 = plan["risk_config_sha256"]
-                risk_profile_status = "ADAPTIVE_PLAN_APPROVED" if plan["approved"] else f"REJECTED:{plan['reason']}"
+                risk_profile_status = "ADAPTIVE_AUTO_PAPER_QUEUED" if plan["approved"] else f"REJECTED:{plan['reason']}"
                 exit_reason = None if plan["approved"] else plan["reason"]
                 if plan["approved"]:
                     sector = adaptive_candidate["sector"]
@@ -545,25 +1182,26 @@ def process_fresh_scan(results_file, expected_session, metadata_file=None, db_pa
                 if not (0 < stop < entry < target):
                     continue
                 from backtest_engine import BacktestConfig, _fee_rate
-                cfg = BacktestConfig(slippage_bps_per_side=SLIPPAGE_BPS_PER_SIDE)
+                cfg = BacktestConfig(slippage_bps_per_side=paper_risk_config.slippage_bps_per_side)
                 buy_rate = _fee_rate(pd.Timestamp(expected), "buy", cfg)
                 sell_rate = _fee_rate(pd.Timestamp(expected), "sell", cfg)
-                stop_fill = stop * (1 - SLIPPAGE_BPS_PER_SIDE / 10_000)
+                stop_fill = stop * (1 - paper_risk_config.slippage_bps_per_side / 10_000)
                 risk_per_share = entry * (1 + buy_rate) - stop_fill * (1 - sell_rate)
-                planned_qty = min(int(MAX_RISK_PER_TRADE // risk_per_share), int(MAX_POSITION_VALUE // (entry * (1 + buy_rate))))
+                planned_qty = min(int(risk_budget // risk_per_share),
+                                  int(paper_risk_config.max_position_value // (entry * (1 + buy_rate))))
                 if planned_qty < 1:
                     continue
-                _risk_snapshot, risk_config_json, risk_config_sha256 = _legacy_risk_snapshot()
+                _risk_snapshot, risk_config_json, risk_config_sha256 = _legacy_risk_snapshot(paper_risk_config)
                 risk_used_at_signal = planned_qty * max(0.0, entry - stop)
-                status = "QUEUED" if mode == "auto" or (mode == "ask" and confidence >= AUTO_CONFIDENCE_THRESHOLD) else "PENDING_APPROVAL"
+                status = "QUEUED"
                 risk_profile_status = "LEGACY_FIXED_ACTIVE"
             cur = db.execute("""INSERT OR IGNORE INTO forward_trades
                 (symbol,signal_date,signal_rank,confidence_pct,reference_close,stop_loss,target_price,
-                 planned_quantity,status,strategy_version,risk_profile_version,risk_profile_status,
+                 planned_quantity,planned_average_volume,status,strategy_version,risk_profile_version,risk_profile_status,
                  risk_tier,risk_budget,planned_risk,risk_config_json,risk_config_sha256,feature_snapshot_json,
                  sector,industry,correlation_group,correlation_method,setup_quality_score,market_regime,exit_reason)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (row["symbol"], expected, rs, confidence, entry, stop, target, planned_qty, status,
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (row["symbol"], expected, rs, confidence, entry, stop, target, planned_qty, planned_average_volume, status,
                  "baseline_v1", selected_risk_profile, risk_profile_status,
                  risk_tier, risk_budget, round(risk_used_at_signal, 2),
                  risk_config_json, risk_config_sha256,
@@ -571,14 +1209,18 @@ def process_fresh_scan(results_file, expected_session, metadata_file=None, db_pa
                  sector, industry, correlation_group, correlation_method, quality_score, market_regime, exit_reason))
             if cur.rowcount and status != "REJECTED_RISK":
                 queued_count += 1
-        db.execute("INSERT INTO paper_sessions(session_date,scan_file,queued,opened,closed,rejected) VALUES(?,?,?,?,?,?)",
-                   (expected, results_file.name, queued_count, opened, closed, rejected_count))
+        circuit_breaker = _paper_entry_gate(db, expected, paper_risk_config)
+        ending_equity = _paper_equity(db, paper_risk_config)
+        db.execute("INSERT OR REPLACE INTO paper_equity_snapshots(session_date,equity) VALUES(?,?)",
+                   (expected, round(ending_equity, 2)))
+        db.execute("INSERT INTO paper_sessions(session_date,scan_file,queued,opened,closed,rejected,circuit_breaker) VALUES(?,?,?,?,?,?,?)",
+                   (expected, results_file.name, queued_count, opened, closed, rejected_count, circuit_breaker))
         db.commit()
         return {"status": "PROCESSED", "session_date": expected,
                 "new_signals_queued": queued_count, "trades_opened": opened,
                 "trades_closed": closed, "risk_rejections": rejected_count,
                 "dividend_credits": dividend_credit_count, "dividend_cash_credited": dividend_credit_amount,
-                "orders_placed": False}
+                "circuit_breaker": circuit_breaker, "orders_placed": False}
     finally:
         db.close()
 
@@ -591,6 +1233,13 @@ def get_forward_book(db_path=DB_PATH):
         profile_row = db.execute("SELECT value FROM paper_settings WHERE key='risk_profile'").fetchone()
         risk_profile = profile_row[0] if profile_row else LEGACY_RISK_PROFILE_VERSION
         actions_count = int(db.execute("SELECT COUNT(*) FROM dividend_actions").fetchone()[0])
+        equity_snapshots = [dict(r) for r in db.execute(
+            "SELECT session_date,equity FROM paper_equity_snapshots ORDER BY session_date"
+        ).fetchall()]
+        entry_trigger_observations = [dict(r) for r in db.execute(
+            "SELECT trade_id,symbol,observed_at_utc,observed_price,entry_limit,trigger,fill_status,source,assumed_fill_price,filled_quantity "
+            "FROM quote_entry_trigger_events ORDER BY observed_at_utc DESC LIMIT 100"
+        ).fetchall()]
     finally:
         db.close()
     closed = [t for t in trades if t["status"] == "CLOSED"]
@@ -599,14 +1248,24 @@ def get_forward_book(db_path=DB_PATH):
     gross_loss = abs(sum(losses))
     avg_win = sum(wins) / len(wins) if wins else None
     avg_loss = gross_loss / len(losses) if losses else None
-    equity = 100_000.0
+    from adaptive_risk import load_config
+    risk_config = load_config()
+    equity = float(risk_config.starting_capital)
     peak = equity
     max_drawdown = 0.0
-    for trade in sorted(closed, key=lambda t: (t["exit_date"] or "", t["id"])):
-        equity += float(trade["net_pnl"] or 0)
+    for snapshot in equity_snapshots:
+        equity = float(snapshot["equity"])
         peak = max(peak, equity)
         if peak > 0:
             max_drawdown = max(max_drawdown, (peak - equity) / peak * 100)
+    if not equity_snapshots:
+        equity = peak = float(risk_config.starting_capital)
+        for trade in sorted(closed, key=lambda t: (t["exit_date"] or "", t["id"])):
+            equity += float(trade["net_pnl"] or 0)
+            peak = max(peak, equity)
+            if peak > 0:
+                max_drawdown = max(max_drawdown, (peak - equity) / peak * 100)
+    latest_breaker = sessions[0].get("circuit_breaker") if sessions else None
     summary = {
         "sessions_processed": len(sessions), "queued_trades": sum(t["status"] == "QUEUED" for t in trades),
         "open_trades": sum(t["status"] == "OPEN" for t in trades), "closed_trades": len(closed),
@@ -618,10 +1277,18 @@ def get_forward_book(db_path=DB_PATH):
         "max_drawdown_percent": round(max_drawdown, 3),
         "net_realized_pnl": round(sum(float(t["net_pnl"] or 0) for t in closed), 2),
         "unrealized_pnl": round(sum(float(t["unrealized_pnl"] or 0) for t in trades if t["status"] == "OPEN"), 2),
-        "costs_included": True, "slippage_bps_per_side": SLIPPAGE_BPS_PER_SIDE,
+        "costs_included": True, "slippage_bps_per_side": risk_config.slippage_bps_per_side,
         "brokerage_assumption": "₹0; actual brokerage varies by broker",
         "live_orders_placed": False, "mode": get_mode(db_path),
         "risk_profile": risk_profile,
+        "risk_limits": {
+            "daily_loss_limit_pct": risk_config.daily_loss_limit_pct,
+            "max_drawdown_limit_pct": risk_config.max_drawdown_limit_pct,
+            "max_entries_per_day": risk_config.max_entries_per_day,
+            "minimum_net_reward_risk": risk_config.minimum_net_reward_risk,
+            "maximum_holding_sessions": risk_config.maximum_holding_sessions,
+        },
+        "circuit_breaker": latest_breaker,
         "risk_rejections": sum(int(s.get("rejected", 0) or 0) for s in sessions),
         "dividend_cash_credited": round(sum(float(t.get("dividend_cash") or 0) for t in trades), 2),
         "dividend_action_count": actions_count,
@@ -643,4 +1310,5 @@ def get_forward_book(db_path=DB_PATH):
     } for t in trades if t["signal_date"] == latest_session
        and t["status"] in {"PENDING_APPROVAL", "QUEUED"}]
     return {"summary": summary, "trades": trades, "sessions": sessions,
-            "latest_session": latest_session, "eligible_setups": eligible_setups}
+            "latest_session": latest_session, "eligible_setups": eligible_setups,
+            "entry_trigger_observations": entry_trigger_observations}

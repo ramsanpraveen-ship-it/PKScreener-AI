@@ -56,6 +56,19 @@ class KiteDataProviderTests(unittest.TestCase):
         provider.get_instruments(force_refresh=True)
         self.assertEqual(len(calls), 2)
 
+    def test_nifty_index_alias_resolves_from_nse_index_instruments(self):
+        provider = self.provider()
+        provider._instruments_cache = pd.DataFrame([{
+            "instrument_token": 256265, "exchange": "NSE", "tradingsymbol": "NIFTY 50",
+            "segment": "INDICES",
+        }])
+        provider._instruments_cached_at = __import__("time").monotonic()
+        self.assertEqual(provider._resolve_token("^NSEI"), 256265)
+
+    def test_nifty_index_aliases_share_a_safe_history_archive_key(self):
+        for symbol in ("^NSEI", "NIFTY 50", "NIFTY50"):
+            self.assertEqual(MarketDataRepository._safe_symbol(symbol), "NIFTY50")
+
     @patch("kite_market_data._credentials", return_value=("key", "secret", "http://localhost"))
     @patch("kite_market_data._get_access_token", return_value="token")
     def test_historical_candles_are_normalized_and_attributed(self, _token, _credentials):

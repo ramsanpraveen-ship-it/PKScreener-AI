@@ -1,192 +1,107 @@
-# Phase 7: local dashboard
+# Local Nifty 100 paper-trading dashboard
 
-The forward paper panel supports two risk profiles: fixed baseline (default)
-and adaptive risk. The adaptive profile records its setup score, selected
-tier, cost-adjusted budget, actual fill risk, sector/industry group and any
-risk rejection reason. New adaptive plans require manual approval; a fill that
-exceeds the saved budget or aggregate portfolio checks is cancelled. The
-quality score is a deterministic feature score, not a probability. Current
-NSE industry classifications can be refreshed in Live Market; they are
-current-only and the industry correlation group is a proxy, so they are not
-used for historical replay.
+The React dashboard is served by a loopback-only FastAPI service. Its main navigation is:
 
-The dashboard is a React + TypeScript + MUI app backed by a loopback FastAPI
-service. The manual portfolio uses PostgreSQL; the automated forward paper book
-uses a local SQLite journal so it remains available independently of PostgreSQL.
-Kite Connect integration is read-only; no real order-placement route exists.
+1. **Scanner** — up to 10 fresh, qualified Nifty 100 daily setups, live paper status, and market-data controls.
+2. **P&L Calendar** — realized net P&L by exit session; records with unknown costs remain visible in date detail but are excluded from net totals.
+3. **Trade History** — daily, weekly, monthly, and custom filters; strategy/status/outcome filters; trade details and Kite daily-chart context.
+4. **Strategy Analytics** — version-separated forward results and the frozen historical baseline.
+5. **Settings** — validated risk defaults, entry pause, risk profile, audit history, and provider health.
 
-## Safety behavior
+No strategy is currently validated for untouched out-of-sample trading. `baseline_v1` remains exploratory, and the dashboard labels that status. Do not interpret paper results as proof of historical profitability.
 
-- Candidate data is shown only when the newest scan metadata proves that the
-  benchmark and every stock row match the expected NSE session.
-- A newer stale or partial run hides all candidate rows; the API never falls
-  back to an older apparently fresh scan.
-- Portfolio mark prices and unrealized P&L are shown only from a fresh scan.
-- Python supplies the displayed risk limits. The dashboard does not calculate
-  trade size or submit orders.
-- PostgreSQL downtime leaves the freshness display available while watchlist
-  and portfolio editing are disabled.
+## Safety and freshness
 
-## Local setup
+- Scanner rows appear only when the newest scan metadata proves every Nifty 100 symbol and the benchmark match the expected completed NSE session.
+- A newer stale or partial run hides candidates. The API does not fall back to an older fresh scan.
+- The automatic paper engine requires a fresh, complete daily scan before identifying the session's setup. During the next session, fresh Kite ticks and a completed one-minute candle may confirm the setup and create a risk-checked paper fill.
+- Fill quantity is bounded by signal-date liquidity and the configured participation limit. Risk, deployment, position, daily-loss, drawdown, and daily-entry limits are checked again at execution.
+- Stop, target, and time exits update the paper journal. Fresh in-session Kite quote ticks can trigger simulated stop/target exits for open positions subscribed to the stream.
+- Kite is read-only. There is no live-order toggle or broker order placement.
+- Pausing automatic entries does not stop monitoring or exiting existing paper positions.
 
-1. Create a local PostgreSQL database named `pkscreener_ai`, and set
-   `DATABASE_URL`, for example:
+## Start locally
 
-   ```sh
-   export DATABASE_URL='postgresql+psycopg://localhost/pkscreener_ai'
-   ```
+From the repository root:
 
-2. Install the API dependencies and start the API from the project root. On first launch, the script creates a random local token in ignored `.env`:
+```sh
+.venv/bin/pip install -r backend/requirements.txt
+./scripts/run_local_api.sh
+```
 
-   ```sh
-   .venv/bin/pip install -r backend/requirements.txt
-   ./scripts/run_local_api.sh
-   ```
+The script creates a random `PKSCREENER_API_TOKEN` in the ignored `.env` on first run and binds the API to `127.0.0.1:8000`. In another terminal:
 
-3. In a second terminal, install and start the dashboard:
+```sh
+cd frontend
+npm ci
+npm run dev
+```
 
-   ```sh
-   cd frontend
-   npm install
-   npm run dev
-   ```
+Open <http://127.0.0.1:5173> and enter the token from `.env`. Requests require that token and non-loopback clients are rejected. Keep `.env`, access tokens, scans, and local databases out of Git.
 
-The frontend is served at `http://127.0.0.1:5173`; API requests are proxied to
-`127.0.0.1:8000`. Enter the token from `.env` when the dashboard prompts. The API
-also rejects non-loopback peers and authenticated routes require that token.
+PostgreSQL is optional for refreshing retained legacy history and the old watchlist endpoints. New automatic paper trading is stored in `data/forward_paper.sqlite3` and continues without PostgreSQL. When the legacy database is unavailable, the unified history API uses retained ledger snapshots and reports that legacy refresh is unavailable.
 
-## API routes
+## Connect Kite
 
-- `GET /api/health` — local API, database, and scan status.
-- `GET /api/dashboard` — freshness status, risk limits, watchlist, and positions.
-- `GET /api/watchlist`, `POST /api/watchlist`, `DELETE /api/watchlist/{symbol}`.
-- `GET /api/portfolio`, `POST /api/portfolio`,
-  `POST /api/portfolio/{id}/close` for manually recorded positions.
-- `GET /api/forward-paper` — daily simulated positions, pending setups, scorecard, and history.
-- `PUT /api/forward-paper/mode` — `manual`, `ask`, or `auto`; all modes control simulation only.
-- `POST /api/forward-paper/{id}/approve` — confirm a pending setup for next-session simulated entry.
-- `GET /api/paper-trades`, `POST /api/paper-trades`,
-  `POST /api/paper-trades/{id}/close` for the older manual simulation journal.
+1. Add the Kite app credentials and callback to the ignored `.env`:
 
-Paper-trade limits use the deterministic Python risk configuration. The
-journal reports realized P&L, win rate, and profit factor before costs; it does
-not claim a validated strategy result or send orders. Historical evaluation
-still requires the separate, provenance-checked backtest data bundle.
-
-Telegram alerts are off unless `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are
-set in the local API process environment. The dashboard sends only after a
-manual confirmation and only when a fresh validated scan has candidates. The
-alert sends candidate symbols/statuses and the scan date to Telegram, so using
-this optional feature transmits those details outside the device. Never place
-the bot token in source files or commit it. No alert is sent by default.
-
-
-## Forward paper tracking
-
-The installed LaunchAgent runs the full qualified-universe scan at 17:30 local
-time on weekdays. A session is recorded only when all stock rows and the
-benchmark pass the NSE freshness gate. Install/reload it with
-`./scripts/install_daily_paper_agent.sh`; remove it with
-`./scripts/uninstall_daily_paper_agent.sh`. Logs are written under
-`data/logs/`. The Mac user session must be active and the machine available.
-
-`manual` waits for a click before each simulated next-session entry. `ask`
-automatically queues deterministic rule scores of at least 90% and waits for
-confirmation below 90%. `auto` queues every eligible setup for simulated
-next-session execution. The displayed score is not a probability estimate.
-The paper journal is `data/forward_paper.sqlite3`. P&L estimates statutory
-charges and 5 bps per-side slippage, and assumes zero broker brokerage. Sourced
-dividend actions can be imported with
-`python scripts/import_dividend_actions.py path/to/dividend_actions.csv` using
-columns `symbol`, `ex_date` (YYYY-MM-DD), `dividend_per_share`, `source`, and
-`source_url` (HTTPS). The importer is idempotent and backfills positions held
-through an already processed ex-date; an action file does not prove complete
-dividend coverage. The dashboard reports credited cash and keeps
-total-return status unverified until coverage is independently established.
-# Strategy intelligence
-
-The dashboard includes a read-only strategy intelligence panel backed by
-`GET /api/strategy-intelligence`. It presents non-gating feature measurements
-and descriptive MFE/MAE and loss-tag summaries for the saved baseline trades.
-The panel keeps these exploratory observations separate from historical
-backtest and forward-paper performance. The current 12-trade sample is not an
-untouched validation set; no win-rate improvement is claimed. See
-`STRATEGY_INTELLIGENCE_IMPLEMENTATION_PLAN.md` and
-`STRATEGY_EXPERIMENT_COMPARISON.md` for the data limitations and blocked tests.
-
-## Optional Kite Connect live quotes
-
-The dashboard can display current NSE quote snapshots for the local Nifty 500
-universe, ranked by change from the previous close and enriched with volume and
-estimated turnover. This lets the live panel surface active stocks without
-waiting for the daily Yahoo-based technical scan. The historical strategy scan
-still uses adjusted Yahoo candles; this live quote panel does not replace that
-history, create strategy signals, or advance paper trades. Live market data
-requires the Connect plan selected in the Kite developer console; the free
-Personal API plan does not include real-time market data. Kite access tokens
-expire at 06:00 IST the next day.
-
-1. Create/subscribe to a Kite Connect app and register this redirect URL:
-   `http://127.0.0.1:8000/api/kite/callback`
-2. Add its API key and secret to the ignored local `.env`:
-
-   ```sh
+   ```text
    KITE_API_KEY=your-api-key
    KITE_API_SECRET=your-api-secret
    KITE_REDIRECT_URL=http://127.0.0.1:8000/api/kite/callback
    ```
 
-3. Restart `./scripts/run_local_api.sh`, then click **Connect Kite** in the live
-   market panel and authorize the local session. The short-lived access token is
-   held in the backend process memory and is not written to Git or `.env`.
-   Reconnect after the daily expiry or after restarting the backend.
+2. Restart the API and choose **Settings → Kite connection and market-data tools → Connect Kite**.
+3. Refresh the current NSE instrument master when the page reports it is missing or old.
 
-The dashboard requests read-only quotes for the Nifty 500 list once per minute.
-Quotes do not change EOD signal rules or advance paper trades; no Kite order API
-is called. A separate WebSocket monitor accepts up to 3,000 explicitly selected
-current NSE EQ symbols, saves validated quote observations to local JSONL, and
-reports reconnect and stale-feed state. Refresh the current instrument master
-before starting the stream. The stream does not aggregate intraday bars or feed
-signals, paper trades, or position monitoring. See the
-[Kite WebSocket documentation](https://kite.trade/docs/connect/v3/websocket/)
-for provider limits and message behavior.
-See [Kite quote docs](https://kite.trade/docs/connect/v3/market-quotes/),
-[Kite authentication docs](https://kite.trade/docs/connect/v3/user/), and
-[Kite API pricing](https://support.zerodha.com/category/trading-and-markets/general-kite/kite-api/articles/what-are-the-charges-for-kite-apis).
+Kite’s access token is held in API-process memory; reconnect after expiry or an API restart. The backend checks every 15 seconds and keeps the verified Nifty 100 plus open/queued paper symbols on one reconnecting **full-mode** stream using the current NSE EQ instrument master. The full-mode packets provide exchange timestamps and cumulative traded volume; market-depth fields are not retained in the observation journal. The Scanner screen can refresh the 2-year, 100-stock daily setup scan from Kite Historical API, including the Nifty 50 benchmark, with strict per-symbol and benchmark session freshness checks. Live-qualified setups require a completed one-minute candle closing above the breakout level with at least 70% close strength, a 1.5× current-session volume threshold versus the 20-day full-session average, and extension within the existing 5% cap. A stale quote, missing candle, missing volume baseline, or failed daily freshness gate cannot trigger an entry. Live entries use the existing `forward_trades` ledger and saved risk controls. Open positions use fresh tick triggers for simulated stop/target exits. Manual subscriptions remain available for observation. Intraday archives are tick-observed only; current Kite historical archives remain unadjusted and ineligible for historical backtesting.
 
-### Kite historical candles (local API)
+If Kite is unconfigured, unauthenticated, disconnected, or stale, live setup confirmation and quote-triggered entries/exits are marked unavailable. The daily swing scan still uses completed-session candles and stays fail-closed on stale or partial data.
 
-The live-market dashboard shows Kite connection health, current instrument
-snapshot status, and a form for fetching and archiving historical NSE candles.
-The protected local API provides:
+## Automatic paper execution assumptions
 
-- `GET /api/kite/health` — local configuration, authorization, and archive status.
-- `GET /api/kite/quality?symbol=INFY&interval=day` — validate an archived series
-  and read its latest provenance manifest.
-- `GET /api/kite/stream` — read the WebSocket state and latest tick freshness.
-- `POST /api/kite/stream/start` — subscribe to symbols in the latest instrument
-  snapshot, for example `{"symbols":["INFY","RELIANCE"]}`.
-- `POST /api/kite/stream/stop` — disconnect and clear subscriptions.
-- `POST /api/kite/instruments/refresh` — download and archive the current NSE
-  instrument master. It does not reconstruct past universe membership.
-- `POST /api/kite/historical` — fetch and persist candles. Send JSON such as:
+- Signals queue once per fresh session and execute only on the immediately following NSE session.
+- The entry limit is the saved reference. If the session opens below the limit, the simulator uses the open with configured slippage capped at the limit. A higher open requires the daily low to touch the limit; no touch cancels the entry. Same-day target touches after a higher open are not credited when OHLC cannot prove ordering.
+- Partial fills are limited using the signal-date 20-session average volume; the entry session’s final volume is not used to decide fill capacity.
+- A quote-triggered stop uses the observed Kite quote as a simulated market exit with configured adverse slippage and estimated fees. A quote-triggered target uses a limit fill at the target, with applicable fees and no adverse exit slippage. Stale and out-of-session quotes are ignored.
+- Daily bars continue to provide stop, target, gap, and time-exit handling. Kite quote exits are persisted as trigger events. None of these actions place broker orders.
+- Limits in Settings are validated and saved with an audit record. Defaults are research starting points, not optimized settings.
 
-  ```json
-  {"symbol":"INFY","interval":"day","start_date":"2026-01-01","end_date":"2026-11-27"}
-  ```
+The active write model is the SQLite `forward_trades` table. `canonical_trade_ledger` is a merged, read-only history projection. Existing Postgres manual trade/position rows remain preserved and are shown with their source and unknown costs. Legacy create/close endpoints return `410 Gone`; duplicate candidates show peer IDs and conflicts for review, without deduplication.
 
-  Include the local API bearer token in the `Authorization` header. Daily
-  history is bounded to ten years per request; intraday intervals have shorter
-  limits. The response includes candle rows and archive filenames.
+## Daily scan schedule
 
-Each ingestion writes normalized candles, a raw response archive, and a
-timestamped SHA-256 provenance manifest. The manifest records corporate actions
-and historical symbol identity as unverified and always marks the series
-ineligible for backtesting. The API checks expected sessions only where the
-repository has a sourced calendar (currently 2026); coverage outside that year
-is explicitly unverified. It also flags duplicate/unexpected sessions, zero
-volume, large price gaps, and volume spikes. Do not use these records as
-backtest inputs until corporate actions, historical symbol mappings,
-point-in-time universe coverage, and benchmark provenance pass their separate
-integrity gates. The endpoints are read-only with respect to the broker; no
-order-placement API is called.
+The optional macOS LaunchAgent runs the daily paper scan at 17:30 local time on weekdays:
+
+```sh
+./scripts/install_daily_paper_agent.sh
+./scripts/uninstall_daily_paper_agent.sh
+```
+
+The runner skips dates not recognized by the configured NSE calendar, duplicate sessions, and dates without an expected completed session. The Mac user session and machine must be available. Logs are under `data/logs/`. Check the Scanner freshness badge before relying on a run; a failed scan does not advance paper state.
+
+## Useful API endpoints
+
+- `GET /api/health` — local API, database, expected scan, and order-disabled status.
+- `GET /api/dashboard` — dashboard freshness and risk limits.
+- `GET /api/forward-paper` — automatic paper journal, settings, and summary.
+- `GET /api/trade-ledger` — forward-book summary plus canonical merged history snapshot.
+- `GET /api/forward-paper/live-monitor` — quote freshness and stop/target status.
+- `GET /api/live-swing` — up to 10 daily-qualified setups with live price, pivot, volume, confirmation state, market/feed health, and freshness.
+- `GET /api/kite/stream/intraday?interval_minutes=1|5|15` — tick-observed candles with completed/forming flags.
+- `GET /api/kite/health`, `GET /api/kite/stream`, `GET /api/kite/stream/observations` — read-only provider state.
+- `POST /api/kite/historical` — fetch/cache daily or intraday history for chart context and diagnostics. Results are not backtest eligible by default.
+
+Older `POST /api/portfolio`, `/api/paper-trades`, and manual close routes return `410 Gone`. Their `GET` history routes remain for backward compatibility and legacy records are preserved.
+
+## Research data and backtests
+
+The latest five-year foundation audit is incomplete: 524 stock archives span 1 April 2025–26 November 2026; point-in-time membership spans 25 May–26 November 2026; action completeness is unverified; and current Kite history is unadjusted. Do not substitute current constituents for historical membership or call the six-month 12-trade baseline validated. See [FOCUSED_SWING_APP_PLAN.md](FOCUSED_SWING_APP_PLAN.md), [BASELINE_MIGRATION_MAP.md](BASELINE_MIGRATION_MAP.md), and [BACKTEST_README.md](BACKTEST_README.md).
+
+## Verification
+
+```sh
+.venv/bin/python -m unittest discover -v
+.venv/bin/python -m unittest discover -s backend/tests -v
+cd frontend && npm run build
+```

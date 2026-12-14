@@ -1,59 +1,113 @@
 from contextlib import asynccontextmanager
+import asyncio
 import csv
-from datetime import datetime
+from datetime import datetime, time as datetime_time
 import json
+import logging
 from pathlib import Path
 import re
 import os
 import secrets
+import threading
+import time
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.responses import HTMLResponse, JSONResponse
-from sqlalchemy import select, text
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from nse_calendar import IST, get_expected_nse_sessions, get_latest_expected_nse_session
-from risk_manager import (
-    TOTAL_CAPITAL,
-    MAX_DEPLOYMENT,
-    MAX_RISK_PER_TRADE,
-    MAX_OPEN_POSITIONS,
-    MAX_POSITION_VALUE,
-    MAX_AGGREGATE_OPEN_RISK,
-)
+from nse_calendar import IST, get_expected_nse_sessions, get_latest_expected_nse_session, is_nse_trading_day
 from .db import SessionLocal, get_db, initialize_database
 from .models import PaperTrade, PortfolioPosition, WatchlistItem
+from .trade_ledger import normalize_legacy_records
 from .scan_service import load_latest_scan
+from swing_universe import (
+    UNIVERSES, available_swing_universes, get_active_swing_universe_id,
+    load_swing_universe, refresh_swing_universe, set_active_swing_universe_id,
+    swing_universe_status,
+)
 from .schemas import (
     KiteHistoricalRequest, KiteStreamRequest, ManualCloseRequest, ManualPositionRequest,
     PaperTradeCloseRequest, PaperTradeRequest, TelegramAlertRequest,
-    WatchlistRequest,
+    WatchlistRequest, SwingUniverseRequest,
 )
-from paper_trading import summarize_paper_trades, validate_paper_entry
+from paper_trading import summarize_paper_trades
 from telegram_alerts import send_telegram_alert, telegram_configured
 from forward_paper import (
-    get_forward_book, get_mode, set_mode, approve_signal,
-    get_risk_profile, set_risk_profile,
+    get_forward_book, get_mode, set_mode, sync_canonical_trade_ledger,
+    get_risk_profile, set_risk_profile, log_risk_config_change, get_risk_config_audit,
+    process_live_quote_observation, _next_nse_session,
 )
-from kite_market_data import KiteMarketDataError, begin_login as begin_kite_login
+from adaptive_risk import AdaptiveRiskConfig, load_config as load_adaptive_risk_config, save_config as save_adaptive_risk_config
+from kite_market_data import KiteMarketDataError, begin_login as begin_kite_login, get_auth_state as get_kite_auth_state
 from kite_market_data import exchange_request_token, get_live_quotes
 from kite_data_provider import (
     HistoricalDataService, InstrumentMasterService, KiteDataProvider,
     MarketDataQualityService, MarketDataRepository,
 )
 from kite_live_stream import kite_live_stream
+from live_swing import LiveSwingScanner
 from sector_classifications import SectorClassificationError, SectorClassificationService
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+LIVE_SWING_SCANNER = LiveSwingScanner(PROJECT_ROOT)
+PAPER_STREAM_SUBSCRIPTION_LOCK = threading.RLock()
+DAILY_SCAN_REFRESH_LOCK = threading.RLock()
+DAILY_SCAN_REFRESH_STATE = {"status": "IDLE", "started_at": None, "completed_at": None,
+                            "expected_session": None, "error": None}
 SYMBOL_PATTERN = re.compile(r"^[A-Z0-9&._-]{1,32}$")
 KITE_MAX_HISTORY_DAYS = {
     "day": 3650, "60minute": 90, "30minute": 60, "15minute": 30,
     "10minute": 30, "5minute": 14, "3minute": 7, "minute": 3,
 }
 KITE_DATA_PROVIDER = KiteDataProvider()
+logger = logging.getLogger(__name__)
+_STREAM_UNIVERSE_ID = get_active_swing_universe_id()
+_STREAM_UNIVERSE_SYMBOLS = None
+_STREAM_RECOVERY_LAST_ATTEMPT = 0.0
+
+kite_live_stream.add_tick_listener(process_live_quote_observation)
+
+
+def _process_live_swing_entry(observation):
+    if not isinstance(observation, dict) or observation.get("source") != "kite_connect_websocket":
+        return
+    setup = LIVE_SWING_SCANNER.setup_for_symbol(observation.get("symbol", ""))
+    if setup is None or setup.get("candidate_status") != "SETUP_WATCH":
+        return
+    try:
+        state = LIVE_SWING_SCANNER.evaluate(kite_live_stream)
+        live_setup = next((row for row in state.get("setups", [])
+                           if row.get("symbol") == observation.get("symbol")), None)
+        if live_setup and live_setup.get("live_status") == "BREAKOUT_CONFIRMED":
+            from forward_paper import process_live_setup_entry
+            process_live_setup_entry(observation, live_setup)
+    except Exception as error:
+        logger.warning("Live swing paper entry check failed for %s (%s)",
+                       observation.get("symbol", "unknown"), type(error).__name__)
+
+
+kite_live_stream.add_tick_listener(_process_live_swing_entry)
+
+
+async def _automatic_paper_quote_subscriptions():
+    """Keep live paper monitoring and stale daily analysis active without UI polling."""
+    while True:
+        if get_kite_auth_state().get("authenticated"):
+            try:
+                await asyncio.to_thread(ensure_paper_position_stream)
+            except Exception as error:
+                detail = getattr(error, "detail", str(error))
+                logger.warning("Automatic paper quote subscription check failed (%s): %s",
+                               type(error).__name__, detail)
+            try:
+                await asyncio.to_thread(_start_daily_scan_refresh, _expected_session())
+            except Exception as error:
+                logger.warning("Automatic Kite historical scan check failed (%s)", type(error).__name__)
+        await asyncio.sleep(15)
 
 
 @asynccontextmanager
@@ -64,7 +118,13 @@ async def lifespan(app):
     except Exception:
         # Keep read-only scanner status available while the local database is configured.
         app.state.database_initialized = False
+    subscription_task = asyncio.create_task(_automatic_paper_quote_subscriptions())
     yield
+    subscription_task.cancel()
+    try:
+        await subscription_task
+    except asyncio.CancelledError:
+        pass
     kite_live_stream.stop()
 
 
@@ -106,8 +166,68 @@ def _expected_session():
     return str(get_latest_expected_nse_session())
 
 
-def _scan():
-    return load_latest_scan(PROJECT_ROOT, _expected_session())
+def _scan(universe_id=None):
+    return load_latest_scan(PROJECT_ROOT, _expected_session(), universe_id=universe_id)
+
+
+def _run_daily_scan_refresh(expected_session, universe_id):
+    try:
+        from stock_screener import run_stock_screener
+        run_stock_screener(universe_id=universe_id)
+        scan = _scan(universe_id)
+        if scan.get("status") != "FRESH" or scan.get("expected_session") != expected_session:
+            raise RuntimeError(scan.get("message") or "Kite historical data did not produce a fresh full-universe scan.")
+        result = {"status": "FRESH", "completed_at": datetime.now(IST).isoformat(),
+                  "expected_session": expected_session, "error": None,
+                  "universe_id": universe_id,
+                  "qualified_candidates": len(scan.get("candidates", []))}
+    except Exception as error:
+        result = {"status": "FAILED", "completed_at": datetime.now(IST).isoformat(),
+                  "expected_session": expected_session,
+                  "universe_id": universe_id,
+                  "error": str(error)[:320] or type(error).__name__}
+    with DAILY_SCAN_REFRESH_LOCK:
+        DAILY_SCAN_REFRESH_STATE.update(result)
+
+
+def _daily_scan_refresh_status():
+    with DAILY_SCAN_REFRESH_LOCK:
+        state = dict(DAILY_SCAN_REFRESH_STATE)
+    scan = _scan()
+    state["historical_scan_status"] = scan.get("status")
+    state["latest_data_date"] = scan.get("latest_data_date")
+    selected_universe_id = get_active_swing_universe_id()
+    if state.get("status") == "RUNNING" and state.get("universe_id") != selected_universe_id:
+        state["queued_universe_id"] = selected_universe_id
+    return state
+
+
+def _start_daily_scan_refresh(expected_session, retry_failed=False):
+    scan = _scan()
+    if scan.get("status") == "FRESH" and scan.get("expected_session") == expected_session:
+        return {**_daily_scan_refresh_status(), "status": "FRESH"}
+    with DAILY_SCAN_REFRESH_LOCK:
+        current = DAILY_SCAN_REFRESH_STATE
+        if current.get("status") == "RUNNING":
+            state = dict(current)
+            selected_universe_id = get_active_swing_universe_id()
+            if state.get("universe_id") != selected_universe_id:
+                state["queued_universe_id"] = selected_universe_id
+            return state
+        if (current.get("status") == "FAILED" and current.get("expected_session") == expected_session
+                and current.get("universe_id") == get_active_swing_universe_id()
+                and not retry_failed):
+            return dict(current)
+        current.update({
+            "status": "RUNNING", "started_at": datetime.now(IST).isoformat(),
+            "completed_at": None, "expected_session": expected_session, "error": None,
+            "universe_id": get_active_swing_universe_id(),
+        })
+        universe_id = get_active_swing_universe_id()
+        worker = threading.Thread(target=_run_daily_scan_refresh, args=(expected_session, universe_id),
+                name=f"kite-{get_active_swing_universe_id().lower()}-daily-scan", daemon=True)
+        worker.start()
+        return dict(current)
 
 
 def _clean_symbol(value):
@@ -173,6 +293,7 @@ def historical_backtest():
     results = PROJECT_ROOT / "data" / "backtest" / "results"
     metrics_path = results / "backtest_metrics.json"
     assumptions_path = results / "backtest_assumptions.json"
+    manifest_path = PROJECT_ROOT / "data" / "backtest" / "universe_manifest.json"
     trades_path = results / "backtest_trades.csv"
     curve_path = results / "backtest_equity_curve.csv"
     if not all(path.is_file() for path in (metrics_path, assumptions_path, trades_path)):
@@ -180,6 +301,7 @@ def historical_backtest():
     try:
         metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
         assumptions = json.loads(assumptions_path.read_text(encoding="utf-8"))
+        data_manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
         with trades_path.open(newline="", encoding="utf-8") as stream:
             trades = list(csv.DictReader(stream))
         equity_curve = []
@@ -192,6 +314,7 @@ def historical_backtest():
         "available": True,
         "metrics": metrics,
         "assumptions": assumptions,
+        "data_manifest": data_manifest,
         "trades": trades,
         "equity_curve": equity_curve,
         "live_orders_placed": False,
@@ -248,6 +371,7 @@ def strategy_intelligence():
 @app.get("/api/dashboard")
 def dashboard():
     scan = _scan()
+    active_risk_config = load_adaptive_risk_config()
     watchlist = []
     positions = []
     database_available = False
@@ -271,14 +395,15 @@ def dashboard():
     return {
         "as_of": datetime.now().astimezone().isoformat(),
         "freshness": scan,
+        "swing_universe": swing_universe_status(),
         "risk_config": {
-            "total_capital": TOTAL_CAPITAL,
-            "max_deployment": MAX_DEPLOYMENT,
-            "max_risk_per_trade": MAX_RISK_PER_TRADE,
-            "max_open_positions": MAX_OPEN_POSITIONS,
-            "max_position_value": MAX_POSITION_VALUE,
-        "max_aggregate_open_risk": MAX_AGGREGATE_OPEN_RISK,
-            "holding_sessions": [2, 20],
+            "total_capital": active_risk_config.starting_capital,
+            "max_deployment": active_risk_config.max_deployment,
+            "max_risk_per_trade": active_risk_config.starting_capital * active_risk_config.max_risk_per_trade_pct / 100,
+            "max_open_positions": active_risk_config.max_positions,
+            "max_position_value": active_risk_config.max_position_value,
+            "max_aggregate_open_risk": active_risk_config.starting_capital * active_risk_config.max_aggregate_open_risk_pct / 100,
+            "holding_sessions": [active_risk_config.minimum_holding_sessions, active_risk_config.maximum_holding_sessions],
         },
         "watchlist": watchlist,
         "portfolio": positions,
@@ -289,6 +414,50 @@ def dashboard():
             os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
         ),
     }
+
+
+@app.get("/api/swing-universe")
+def swing_universe():
+    return {**swing_universe_status(), "available_universes": available_swing_universes()}
+
+
+@app.put("/api/swing-universe")
+def update_swing_universe(body: SwingUniverseRequest):
+    try:
+        previous = get_active_swing_universe_id()
+        if previous != body.universe_id:
+            try:
+                load_swing_universe(body.universe_id)
+            except (OSError, ValueError):
+                try:
+                    refresh_swing_universe(body.universe_id)
+                except Exception as refresh_error:
+                    # Keep a valid archived snapshot usable when NSE is temporarily unavailable.
+                    try:
+                        load_swing_universe(body.universe_id)
+                    except Exception as cache_error:
+                        raise RuntimeError(f"NSE refresh failed ({refresh_error}); cached snapshot unavailable ({cache_error})") from refresh_error
+        selected = set_active_swing_universe_id(body.universe_id)
+    except (OSError, ValueError, RuntimeError) as error:
+        raise HTTPException(status_code=503, detail=f"Could not verify {UNIVERSES[body.universe_id]['label']} constituents: {error}") from error
+    LIVE_SWING_SCANNER.evaluate(kite_live_stream, force_scan_reload=True)
+    stream_result = None
+    subscription_error = None
+    try:
+        stream_result = ensure_paper_position_stream()
+    except (HTTPException, KiteMarketDataError, RuntimeError, ValueError) as error:
+        subscription_error = str(getattr(error, "detail", error))
+    refresh = None
+    if get_kite_auth_state().get("authenticated"):
+        refresh = _start_daily_scan_refresh(_expected_session(), retry_failed=True)
+    message = "Universe selected. A fresh full-universe scan is required before paper entries."
+    if refresh and refresh.get("queued_universe_id") == selected:
+        previous_label = UNIVERSES.get(refresh.get("universe_id"), {}).get("label", "current universe")
+        message = f"{UNIVERSES[selected]['label']} selected. The {previous_label} scan is finishing; the new universe is queued next."
+    return {**swing_universe_status(), "changed": previous != selected,
+            "daily_scan_refresh": refresh, "stream": stream_result,
+            "subscription_error": subscription_error,
+            "message": message}
 
 
 @app.get("/api/live-market")
@@ -402,9 +571,9 @@ def forward_paper_live_monitor():
         state = "NO_FRESH_QUOTE"
         if price is not None:
             if price <= float(trade["stop_loss"]):
-                state = "AT_OR_BELOW_STOP"
+                state = "STOP_EXIT_SIMULATED"
             elif price >= float(trade["target_price"]):
-                state = "AT_OR_ABOVE_TARGET"
+                state = "TARGET_EXIT_SIMULATED"
             else:
                 state = "BETWEEN_LEVELS"
         positions.append({
@@ -415,13 +584,14 @@ def forward_paper_live_monitor():
             "state": state,
         })
     return {"positions": positions, "quote_state": kite_live_stream.status()["state"],
-            "read_only": True, "thresholds_are_alerts_not_fills": True,
+            "automatic_paper_exits": True, "quote_crossings_are_simulated_fills": True,
+            "fill_model": "stop market at observed quote with configured exit slippage; target limit at target price without exit slippage",
             "live_orders_enabled": False}
 
 
 @app.post("/api/kite/stream/start")
 def start_kite_stream(body: KiteStreamRequest):
-    """Subscribe only to NSE cash EQ symbols in the latest archived master."""
+    """Add observation symbols to the managed read-only NSE cash EQ stream."""
     symbols = list(dict.fromkeys(_clean_symbol(value) for value in body.symbols))
     instrument_dir = PROJECT_ROOT / "data" / "kite_market_data" / "instruments"
     snapshots = sorted(instrument_dir.glob("kite_nse_instruments_*.csv")) if instrument_dir.is_dir() else []
@@ -439,6 +609,13 @@ def start_kite_stream(body: KiteStreamRequest):
         missing = [symbol for symbol in symbols if symbol not in token_by_symbol]
         if missing:
             raise HTTPException(status_code=422, detail=f"Symbols are not current NSE EQ instruments: {', '.join(missing[:10])}")
+        current = kite_live_stream.status()
+        additions = {symbol: token_by_symbol[symbol] for symbol in symbols
+                     if symbol not in set(current.get("symbols", []))}
+        if current.get("stream_started") and current.get("state") != "DISCONNECTED":
+            return kite_live_stream.add_subscriptions(additions) if additions else current
+        if current.get("stream_started"):
+            kite_live_stream.stop()
         return kite_live_stream.start({symbol: token_by_symbol[symbol] for symbol in symbols})
     except KiteMarketDataError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
@@ -449,6 +626,141 @@ def start_kite_stream(body: KiteStreamRequest):
 @app.post("/api/kite/stream/stop")
 def stop_kite_stream():
     return kite_live_stream.stop()
+
+
+@app.post("/api/kite/stream/ensure-paper-positions")
+def ensure_paper_position_stream():
+    with PAPER_STREAM_SUBSCRIPTION_LOCK:
+        return _ensure_paper_position_stream()
+
+
+def _ensure_paper_position_stream():
+    """Keep the selected swing universe and eligible paper positions on one read-only Kite stream."""
+    global _STREAM_UNIVERSE_ID, _STREAM_UNIVERSE_SYMBOLS, _STREAM_RECOVERY_LAST_ATTEMPT
+    trades = get_forward_book()["trades"]
+    today = datetime.now(IST).date()
+    position_symbols = {str(trade["symbol"]).strip().upper()
+                        for trade in trades if trade.get("status") == "OPEN"}
+    entry_symbols = set()
+    for trade in trades:
+        if trade.get("status") != "QUEUED":
+            continue
+        try:
+            if _next_nse_session(datetime.fromisoformat(str(trade["signal_date"])).date()) == today:
+                entry_symbols.add(str(trade["symbol"]).strip().upper())
+        except (TypeError, ValueError):
+            continue
+    universe_id = get_active_swing_universe_id()
+    try:
+        universe_symbols = set(load_swing_universe(universe_id))
+    except (OSError, ValueError):
+        universe_symbols = set()
+    if _STREAM_UNIVERSE_SYMBOLS is None:
+        _STREAM_UNIVERSE_SYMBOLS = set(universe_symbols)
+    existing = kite_live_stream.status()
+    already = set(existing.get("symbols", []))
+    extra_symbols = already - set(_STREAM_UNIVERSE_SYMBOLS)
+    symbols = sorted(universe_symbols | position_symbols | entry_symbols | extra_symbols)
+    if not symbols:
+        return {**kite_live_stream.status(), "paper_position_symbols": [], "paper_entry_symbols": [],
+                "automatic_monitoring": True, "universe_subscription_status": "UNIVERSE_UNAVAILABLE"}
+    instrument_dir = PROJECT_ROOT / "data" / "kite_market_data" / "instruments"
+    snapshots = sorted(instrument_dir.glob("kite_nse_instruments_*.csv")) if instrument_dir.is_dir() else []
+    if not snapshots:
+        raise HTTPException(status_code=409, detail="Refresh the Kite NSE instrument master before monitoring paper positions")
+    try:
+        with snapshots[-1].open("r", newline="", encoding="utf-8") as source:
+            token_by_symbol = {
+                str(row.get("tradingsymbol", "")).strip().upper(): int(row["instrument_token"])
+                for row in csv.DictReader(source)
+                if row.get("exchange") == "NSE" and row.get("segment") == "NSE"
+                and row.get("instrument_type") == "EQ" and row.get("instrument_token", "").isdigit()
+            }
+        missing = [symbol for symbol in symbols if symbol not in token_by_symbol]
+        if missing:
+            raise HTTPException(status_code=422, detail=f"Symbols are absent from the current NSE EQ master: {', '.join(missing[:10])}")
+        existing = kite_live_stream.status()
+        already = set(existing.get("symbols", []))
+        instruments = {symbol: token_by_symbol[symbol] for symbol in symbols if symbol not in already}
+        universe_changed = _STREAM_UNIVERSE_ID != universe_id
+        now_local = datetime.now(IST)
+        market_open = (is_nse_trading_day(now_local.date())
+                       and datetime_time(9, 15) <= now_local.time().replace(tzinfo=None) <= datetime_time(15, 30))
+        tick_age = existing.get("last_tick_age_seconds")
+        stale_after_wake = (market_open and existing.get("state") == "STALE"
+                            and tick_age is not None and tick_age >= 60)
+        reconnect_exhausted = (existing.get("stream_started")
+                               and existing.get("state") == "DISCONNECTED")
+        recovery_requested = stale_after_wake or reconnect_exhausted
+        recovery_allowed = time.monotonic() - _STREAM_RECOVERY_LAST_ATTEMPT >= 60
+        if universe_changed and existing.get("stream_started"):
+            kite_live_stream.stop()
+            status = kite_live_stream.start({symbol: token_by_symbol[symbol] for symbol in symbols})
+        elif recovery_requested and recovery_allowed:
+            cause = "stale ticks after sleep" if stale_after_wake else "disconnected Kite stream"
+            logger.warning("Restarting Kite quote stream after %s", cause)
+            _STREAM_RECOVERY_LAST_ATTEMPT = time.monotonic()
+            kite_live_stream.stop()
+            status = kite_live_stream.start({symbol: token_by_symbol[symbol] for symbol in symbols})
+        elif recovery_requested:
+            status = existing
+        elif existing.get("stream_started") and existing.get("state") != "DISCONNECTED":
+            status = kite_live_stream.add_subscriptions(instruments) if instruments else existing
+        else:
+            if existing.get("stream_started"):
+                kite_live_stream.stop()
+            status = kite_live_stream.start({symbol: token_by_symbol[symbol] for symbol in symbols})
+        _STREAM_UNIVERSE_ID = universe_id
+        _STREAM_UNIVERSE_SYMBOLS = set(universe_symbols)
+        return {**status, "paper_position_symbols": sorted(position_symbols),
+                "paper_entry_symbols": sorted(entry_symbols), "automatic_monitoring": True,
+                "universe_subscription_status": "SUBSCRIBED",
+                "universe_id": universe_id, "universe_symbols": len(universe_symbols)}
+    except KiteMarketDataError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except (OSError, ValueError, RuntimeError) as error:
+        raise HTTPException(status_code=503, detail="Could not subscribe open paper positions to Kite quotes") from error
+
+
+@app.get("/api/live-swing")
+def live_swing_scan():
+    """Return daily-qualified setups from the selected universe with live confirmation."""
+    subscription_error = None
+    try:
+        ensure_paper_position_stream()
+    except HTTPException as error:
+        subscription_error = str(error.detail)
+    except (KiteMarketDataError, RuntimeError, ValueError) as error:
+        subscription_error = str(error)
+        # The result still reports unavailable quotes and scanner freshness.
+        pass
+    result = LIVE_SWING_SCANNER.evaluate(kite_live_stream)
+    result["kite_auth"] = get_kite_auth_state()
+    if (result.get("historical_scan_status") != "FRESH"
+            and result["kite_auth"].get("authenticated")):
+        _start_daily_scan_refresh(_expected_session())
+    result["subscription_error"] = subscription_error
+    result["daily_scan_refresh"] = _daily_scan_refresh_status()
+    return result
+
+
+@app.post("/api/live-swing/refresh-daily")
+def refresh_live_swing_daily_scan():
+    """Refresh the validated selected-universe daily scan from Kite history."""
+    auth = get_kite_auth_state()
+    if not auth.get("authenticated"):
+        raise HTTPException(status_code=409, detail="Connect Kite before refreshing daily historical analysis.")
+    return _start_daily_scan_refresh(_expected_session(), retry_failed=True)
+
+
+@app.get("/api/kite/stream/intraday")
+def kite_stream_intraday(interval_minutes: int = 1):
+    """Expose observed 1, 5, or 15-minute bars and their forming status."""
+    if interval_minutes not in {1, 5, 15}:
+        raise HTTPException(status_code=422, detail="interval_minutes must be 1, 5, or 15")
+    return {"interval_minutes": interval_minutes,
+            "bars": kite_live_stream.intraday_bars(interval_minutes),
+            "coverage": "ticks_observed_only", "live_orders_enabled": False}
 
 
 @app.post("/api/kite/instruments/refresh")
@@ -666,58 +978,12 @@ def get_portfolio(db: Session = Depends(get_db)):
 
 @app.post("/api/portfolio", status_code=201)
 def add_manual_position(body: ManualPositionRequest, db: Session = Depends(get_db)):
-    db.execute(text("SELECT pg_advisory_xact_lock(505051)"))
-    if body.manual_recorded is not True:
-        raise HTTPException(status_code=422, detail="Confirm this is a manually recorded existing position")
-    symbol = _clean_symbol(body.symbol)
-    if body.stop_loss >= body.entry_price:
-        raise HTTPException(status_code=422, detail="Stop loss must be below entry price for a long cash position")
-    if body.target_price is not None and body.target_price <= body.entry_price:
-        raise HTTPException(status_code=422, detail="Target reference must be above entry price")
-    planned_risk = (body.entry_price - body.stop_loss) * body.quantity
-    investment = body.entry_price * body.quantity
-    if planned_risk > MAX_RISK_PER_TRADE:
-        raise HTTPException(status_code=422, detail="Recorded position exceeds the ₹500 planned risk limit")
-    if investment > MAX_POSITION_VALUE:
-        raise HTTPException(status_code=422, detail="Recorded position exceeds the ₹20,000 per-position limit")
-    open_items = db.scalars(select(PortfolioPosition).where(PortfolioPosition.status == "OPEN")).all()
-    aggregate_risk = sum((item.entry_price - item.stop_loss) * item.quantity for item in open_items)
-    if aggregate_risk + planned_risk > MAX_AGGREGATE_OPEN_RISK:
-        raise HTTPException(status_code=422, detail="Recorded positions would exceed the ₹1,500 aggregate risk limit")
-    if len(open_items) >= MAX_OPEN_POSITIONS:
-        raise HTTPException(status_code=422, detail="Maximum three open positions reached")
-    deployed = sum(item.entry_price * item.quantity for item in open_items)
-    if deployed + investment > MAX_DEPLOYMENT or deployed + investment > TOTAL_CAPITAL:
-        raise HTTPException(status_code=422, detail="Recorded positions would exceed deployment limits")
-    position = PortfolioPosition(
-        symbol=symbol,
-        quantity=body.quantity,
-        entry_price=body.entry_price,
-        stop_loss=body.stop_loss,
-        target_price=body.target_price,
-        opened_on=body.opened_on,
-        status="OPEN",
-    )
-    db.add(position)
-    db.commit()
-    db.refresh(position)
-    return {"id": position.id, "symbol": symbol, "manual_record_only": True, "order_placed": False}
+    raise HTTPException(status_code=410, detail="Manual portfolio writes are retired; legacy records remain available in read-only history")
 
 
 @app.post("/api/portfolio/{position_id}/close")
 def close_manual_position(position_id: int, body: ManualCloseRequest, db: Session = Depends(get_db)):
-    if body.manual_confirmation is not True:
-        raise HTTPException(status_code=422, detail="Confirm that this position was closed manually")
-    position = db.get(PortfolioPosition, position_id)
-    if position is None:
-        raise HTTPException(status_code=404, detail="Position not found")
-    if position.status != "OPEN":
-        raise HTTPException(status_code=409, detail="Position is already closed")
-    position.status = "CLOSED"
-    position.exit_price = body.exit_price
-    position.closed_on = body.closed_on
-    db.commit()
-    return {"id": position.id, "symbol": position.symbol, "status": "CLOSED", "order_placed": False}
+    raise HTTPException(status_code=410, detail="Manual portfolio writes are retired; legacy records remain unchanged")
 
 
 @app.get("/api/forward-paper")
@@ -735,7 +1001,40 @@ def update_forward_paper_risk_profile(body: dict):
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     return {"risk_profile": profile, "live_orders_enabled": False,
-            "manual_approval_required": profile == "adaptive_risk_v1"}
+            "manual_approval_required": False}
+
+
+@app.get("/api/forward-paper/risk-config")
+def get_forward_paper_risk_config():
+    config = load_adaptive_risk_config()
+    return {key: getattr(config, key) for key in AdaptiveRiskConfig.__dataclass_fields__}
+
+
+@app.put("/api/forward-paper/risk-config")
+def update_forward_paper_risk_config(body: dict):
+    current = load_adaptive_risk_config()
+    if body.get("allow_live_orders", False) is not False or body.get("paper_trading_only", True) is not True:
+        raise HTTPException(status_code=422, detail="Risk settings must remain paper-only with broker orders disabled")
+    if body.get("require_manual_approval", False) is not False:
+        raise HTTPException(status_code=422, detail="New qualified paper entries are automatic")
+    known = set(AdaptiveRiskConfig.__dataclass_fields__)
+    unknown = set(body) - known
+    if unknown:
+        raise HTTPException(status_code=422, detail=f"Unknown risk settings: {', '.join(sorted(unknown))}")
+    values = {key: getattr(current, key) for key in known}
+    values.update(body)
+    try:
+        config = AdaptiveRiskConfig(**values).validate()
+        save_adaptive_risk_config(config)
+        log_risk_config_change(current.to_dict(), config.to_dict(), source="settings_api")
+    except (TypeError, ValueError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return {key: getattr(config, key) for key in AdaptiveRiskConfig.__dataclass_fields__}
+
+
+@app.get("/api/forward-paper/risk-config/audit")
+def forward_paper_risk_config_audit():
+    return {"changes": get_risk_config_audit()}
 
 
 @app.put("/api/forward-paper/mode")
@@ -749,11 +1048,7 @@ def update_forward_paper_mode(body: dict):
 
 @app.post("/api/forward-paper/{trade_id}/approve")
 def approve_forward_paper_trade(trade_id: int, body: dict):
-    if body.get("manual_confirmation") is not True:
-        raise HTTPException(status_code=422, detail="Confirm this simulated trade for next-session paper entry")
-    if not approve_signal(trade_id):
-        raise HTTPException(status_code=409, detail="Trade is no longer awaiting approval")
-    return {"id": trade_id, "status": "QUEUED", "simulated_only": True, "order_placed": False}
+    raise HTTPException(status_code=410, detail="Manual approval is retired; new qualified paper signals queue automatically")
 
 
 @app.get("/api/paper-trades")
@@ -771,46 +1066,33 @@ def get_paper_trades(db: Session = Depends(get_db)):
     return {"summary": summarize_paper_trades(rows), "trades": rows}
 
 
+@app.get("/api/trade-ledger")
+def get_trade_ledger():
+    """Return one product snapshot: forward book plus additive legacy history projection."""
+    book = get_forward_book()
+    legacy_available = True
+    try:
+        with SessionLocal() as db:
+            paper_trades = db.scalars(select(PaperTrade).order_by(PaperTrade.opened_on.desc())).all()
+            positions = db.scalars(select(PortfolioPosition).order_by(PortfolioPosition.opened_on.desc())).all()
+            legacy_records = normalize_legacy_records(paper_trades, positions)
+    except SQLAlchemyError:
+        legacy_available = False
+        legacy_records = []
+    records = sync_canonical_trade_ledger(legacy_records)
+    return {"records": records, "record_count": len(records),
+            "legacy_records_net_pnl_included": False, "live_orders_placed": False,
+            "legacy_records_refreshed": legacy_available, "forward_book": book}
+
+
 @app.post("/api/paper-trades", status_code=201)
 def add_paper_trade(body: PaperTradeRequest, db: Session = Depends(get_db)):
-    db.execute(text("SELECT pg_advisory_xact_lock(505051)"))
-    if body.simulation_confirmation is not True:
-        raise HTTPException(status_code=422, detail="Confirm this is a simulated paper trade")
-    symbol = _clean_symbol(body.symbol)
-    if body.target_price is not None and body.target_price <= body.entry_price:
-        raise HTTPException(status_code=422, detail="Target reference must be above entry price")
-    open_items = db.scalars(select(PaperTrade).where(PaperTrade.status == "OPEN")).all()
-    deployed = sum(item.entry_price * item.quantity for item in open_items)
-    aggregate_risk = sum((item.entry_price - item.stop_loss) * item.quantity for item in open_items)
-    try:
-        validate_paper_entry(body.entry_price, body.stop_loss, body.quantity, len(open_items), deployed, aggregate_risk)
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
-    trade = PaperTrade(
-        symbol=symbol, quantity=body.quantity, entry_price=body.entry_price,
-        stop_loss=body.stop_loss, target_price=body.target_price,
-        opened_on=body.opened_on, status="OPEN",
-    )
-    db.add(trade)
-    db.commit()
-    db.refresh(trade)
-    return {"id": trade.id, "symbol": symbol, "status": "OPEN", "simulated_only": True, "order_placed": False}
+    raise HTTPException(status_code=410, detail="Manual paper-trade writes are retired; qualified signals execute automatically in the forward-paper engine")
 
 
 @app.post("/api/paper-trades/{trade_id}/close")
 def close_paper_trade(trade_id: int, body: PaperTradeCloseRequest, db: Session = Depends(get_db)):
-    if body.simulation_confirmation is not True:
-        raise HTTPException(status_code=422, detail="Confirm this is a simulated close")
-    trade = db.get(PaperTrade, trade_id)
-    if trade is None:
-        raise HTTPException(status_code=404, detail="Paper trade not found")
-    if trade.status != "OPEN":
-        raise HTTPException(status_code=409, detail="Paper trade is already closed")
-    trade.status = "CLOSED"
-    trade.exit_price = body.exit_price
-    trade.closed_on = body.closed_on
-    db.commit()
-    return {"id": trade.id, "symbol": trade.symbol, "status": "CLOSED", "simulated_only": True, "order_placed": False}
+    raise HTTPException(status_code=410, detail="Manual paper-trade writes are retired; exits are simulated by the automatic paper engine")
 
 
 @app.post("/api/alerts/telegram")

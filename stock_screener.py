@@ -6,8 +6,8 @@ from pathlib import Path
 import time
 
 from technical_engine import run_technical_analysis
-from relative_strength import fetch_close_prices, INDEX_SYMBOL
-from risk_manager import MAX_RISK_PER_TRADE, MAX_POSITION_VALUE
+from relative_strength import INDEX_SYMBOL
+from kite_scanner_data import fetch_kite_close_series
 from nse_calendar import (
     get_latest_expected_nse_session,
     get_latest_data_date,
@@ -15,6 +15,12 @@ from nse_calendar import (
 from market_regime import analyze_market_regime
 from strategy_features import score_setup_quality
 from sector_classifications import SectorClassificationService
+from nifty100_universe import SNAPSHOT_FILE
+from swing_universe import (
+    get_active_swing_universe_id, get_swing_universe_manifest, load_swing_universe,
+)
+from trade_economics import calculate_trade_plan
+from adaptive_risk import load_config as load_paper_risk_config
 
 
 # ==========================================
@@ -25,9 +31,7 @@ DEFAULT_PERIOD = "2y"
 
 PROJECT_DIR = Path(__file__).resolve().parent
 
-UNIVERSE_FILE = (
-    PROJECT_DIR / "data" / "filtered_universe_final.csv"
-)
+UNIVERSE_FILE = SNAPSHOT_FILE
 
 OUTPUT_DIR = PROJECT_DIR / "data" / "screening_results"
 
@@ -40,8 +44,13 @@ SCAN_LIMIT = None
 # LOAD STOCK UNIVERSE
 # ==========================================
 
-def load_universe(csv_file=UNIVERSE_FILE):
+def load_universe(csv_file=None):
 
+    # The default scanner universe follows the persisted Settings selection.
+    if csv_file is None:
+        return load_swing_universe()
+
+    csv_file = Path(csv_file)
     if not csv_file.exists():
         raise FileNotFoundError(
             f"Universe file not found: {csv_file}"
@@ -178,7 +187,7 @@ def explain_decision(result):
 # RESULT EXTRACTION
 # ==========================================
 
-def extract_screening_row(result):
+def extract_screening_row(result, risk_config=None):
 
     trend = result.get("trend_analysis", {})
     relative_strength = result.get(
@@ -191,15 +200,17 @@ def extract_screening_row(result):
     entry = levels.get("entry_price")
     stop = levels.get("stop_loss")
     target = levels.get("target_reference_2r")
+    candidate_status = summary.get("candidate_status")
+    risk_config = risk_config or load_paper_risk_config()
+    plan = calculate_trade_plan(
+        entry, stop, target, result.get("analysis_date"), candidate_status,
+        risk_budget=risk_config.starting_capital * risk_config.max_risk_per_trade_pct / 100,
+        position_value_limit=risk_config.max_position_value,
+        minimum_net_reward_risk=risk_config.minimum_net_reward_risk,
+        slippage_bps_per_side=risk_config.slippage_bps_per_side,
+    )
     trend_count = trend.get("conditions_passed") or 0
     confidence = round((float(trend_count) / 9 * 50) + (20 if summary.get("relative_strength_pass") else 0) + (15 if summary.get("vcp_sequence_pass") else 0) + (15 if summary.get("breakout_confirmed") else 0), 1)
-    quantity = 0
-    try:
-        risk_per_share = float(entry) - float(stop)
-        if risk_per_share > 0 and float(entry) > 0:
-            quantity = min(int(MAX_RISK_PER_TRADE // risk_per_share), int(MAX_POSITION_VALUE // float(entry)))
-    except (TypeError, ValueError):
-        pass
 
     rejection_reasons = explain_decision(result)
 
@@ -208,15 +219,35 @@ def extract_screening_row(result):
         "symbol": result.get("symbol"),
         "latest_price": result.get("latest_price"),
         "entry_reference": entry,
+        "entry_range_low": plan["entry_range_low"],
+        "entry_range_high": plan["entry_range_high"],
+        "entry_trigger_status": plan["entry_trigger_status"],
         "stop_loss": stop,
         "target_price": target,
+        "pivot_price": (breakout.get("pivot") or {}).get("pivot_price"),
         "breakout_level": breakout.get("breakout_level"),
-        "planned_quantity": quantity,
+        "risk_budget": plan["risk_budget"],
+        "risk_per_share_after_costs": plan["risk_per_share_after_costs"],
+        "expected_net_reward_risk": plan["expected_net_reward_risk"],
+        "minimum_net_reward_risk": plan["minimum_net_reward_risk"],
+        "minimum_net_reward_risk_pass": plan["minimum_net_reward_risk_pass"],
+        "planned_quantity": plan["planned_quantity"],
+        "capital_allocation": plan["capital_allocation"],
+        "estimated_entry_fill": plan["estimated_entry_fill"],
+        "estimated_stop_fill": plan["estimated_stop_fill"],
+        "estimated_target_fill": plan["estimated_target_fill"],
+        "cost_assumption": plan["cost_assumption"],
+        "entry_logic": plan["entry_logic"],
+        "stop_logic": plan["stop_logic"],
+        "target_logic": plan["target_logic"],
+        "invalidation_conditions": plan["invalidation_conditions"],
         "confidence_pct": confidence,
-        "eligible_for_paper": bool(summary.get("candidate_status") == "BREAKOUT_CONFIRMED" and quantity > 0),
+        "eligible_for_paper": plan["eligible_for_paper"],
+        "qualification_reason": plan["qualification_reason"],
+        "pattern": "VCP breakout" if summary.get("vcp_sequence_pass") else "Trend breakout",
         "market_data_source": result.get("data_info", {}).get("latest_bar_source"),
 
-        "candidate_status": summary.get("candidate_status"),
+        "candidate_status": candidate_status,
 
         "trend_conditions_passed":
             trend.get("conditions_passed"),
@@ -255,7 +286,7 @@ def extract_screening_row(result):
 # RANKING
 # ==========================================
 
-def rank_results(results, sector_classifications=None, sector_manifest=None):
+def rank_results(results, sector_classifications=None, sector_manifest=None, max_candidates=10):
 
     status_priority = {
         "BREAKOUT_CONFIRMED": 0,
@@ -344,12 +375,14 @@ def rank_results(results, sector_classifications=None, sector_manifest=None):
             status_priority.get(
                 row.get("candidate_status"), 4
             ),
+            -numeric_value(row.get("setup_quality_score"), 0),
             -numeric_value(
                 row.get("relative_strength")
             ),
             -numeric_value(
                 row.get("trend_conditions_passed"), 0
             ),
+            str(row.get("symbol") or ""),
         )
     )
 
@@ -357,11 +390,17 @@ def rank_results(results, sector_classifications=None, sector_manifest=None):
 
     for row in results:
 
-        if row.get("candidate_status") == "BREAKOUT_CONFIRMED":
+        is_qualified = (
+            row.get("candidate_status") == "BREAKOUT_CONFIRMED"
+            and numeric_value(row.get("planned_quantity"), 0) > 0
+            and row.get("minimum_net_reward_risk_pass") is True
+        )
+        if is_qualified and rank < max_candidates:
             rank += 1
             row["rank"] = rank
         else:
             row["rank"] = ""
+        row["eligible_for_paper"] = bool(is_qualified and row.get("rank"))
 
     return results
 
@@ -387,12 +426,32 @@ def save_results(results):
         "symbol",
         "latest_price",
         "entry_reference",
+        "entry_range_low",
+        "entry_range_high",
+        "entry_trigger_status",
         "stop_loss",
         "target_price",
+        "pivot_price",
         "breakout_level",
+        "risk_budget",
+        "risk_per_share_after_costs",
+        "expected_net_reward_risk",
+        "minimum_net_reward_risk",
+        "minimum_net_reward_risk_pass",
         "planned_quantity",
+        "capital_allocation",
+        "estimated_entry_fill",
+        "estimated_stop_fill",
+        "estimated_target_fill",
+        "cost_assumption",
+        "entry_logic",
+        "stop_logic",
+        "target_logic",
+        "invalidation_conditions",
         "confidence_pct",
         "eligible_for_paper",
+        "qualification_reason",
+        "pattern",
         "market_data_source",
         "candidate_status",
         "trend_conditions_passed",
@@ -403,6 +462,10 @@ def save_results(results):
         "breakout_status",
         "breakout_confirmed",
         "market_regime",
+        "market_regime_as_of",
+        "market_regime_source",
+        "market_breadth_available",
+        "research_features",
         "relative_strength_percentile",
         "relative_strength_rank_universe_count",
         "setup_quality_score",
@@ -438,12 +501,25 @@ def save_results(results):
         )
 
         writer.writeheader()
-        writer.writerows(results)
+        export_rows = [
+            {
+                **row,
+                # Preserve the structured features as valid JSON in the CSV.
+                "research_features": json.dumps(
+                    row.get("research_features") or {},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    default=str,
+                ),
+            }
+            for row in results
+        ]
+        writer.writerows(export_rows)
 
     # Only confirmed breakout candidates.
     candidates = [
         row for row in results
-        if row.get("candidate_status") == "BREAKOUT_CONFIRMED"
+        if row.get("eligible_for_paper")
     ]
 
     candidate_file = OUTPUT_DIR / (
@@ -463,13 +539,15 @@ def save_results(results):
         )
 
         writer.writeheader()
-        writer.writerows(candidates)
+        writer.writerows(
+            row for row in export_rows if row.get("eligible_for_paper")
+        )
 
     return all_file, candidate_file
 
 
 def save_scan_metadata(all_file, candidate_file, expected_date,
-                       benchmark_date, results):
+                       benchmark_date, results, universe_manifest=None, universe_id=None):
     """Persist the freshness evidence the dashboard needs before showing a scan."""
     expected_text = str(expected_date)
     stock_dates = {
@@ -498,7 +576,7 @@ def save_scan_metadata(all_file, candidate_file, expected_date,
     timestamp = all_file.stem.removeprefix("screening_results_")
     metadata_file = OUTPUT_DIR / f"scan_metadata_{timestamp}.json"
     metadata = {
-        "schema_version": 1,
+        "schema_version": 4,
         "created_at": datetime.now().astimezone().isoformat(),
         "freshness_status": "FRESH" if fresh else "PARTIAL_OR_STALE",
         "expected_session": expected_text,
@@ -519,6 +597,9 @@ def save_scan_metadata(all_file, candidate_file, expected_date,
         "sector_classification_manifest_sha256": next((row.get("classification_manifest_sha256") for row in results if row.get("classification_manifest_sha256")), None),
         "sector_classification_scope": "current snapshot only; not used for historical replay",
         "correlation_method": "NSE Indices industry proxy only; empirical correlation unavailable",
+        "universe_id": universe_id if universe_manifest else "CUSTOM_OR_UNVERIFIED",
+        "universe_count": universe_manifest.get("constituent_count") if universe_manifest else None,
+        "universe_snapshot_sha256": universe_manifest.get("normalized_sha256") if universe_manifest else None,
     }
     temporary_file = metadata_file.with_suffix(".json.tmp")
     temporary_file.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
@@ -533,11 +614,16 @@ def save_scan_metadata(all_file, candidate_file, expected_date,
 def run_stock_screener(
     symbols=None,
     period=DEFAULT_PERIOD,
-    limit=SCAN_LIMIT
+    limit=SCAN_LIMIT,
+    universe_id=None,
 ):
 
+    universe_manifest = None
+    risk_config = load_paper_risk_config()
     if symbols is None:
-        symbols = load_universe()
+        universe_id = universe_id or get_active_swing_universe_id()
+        symbols = load_swing_universe(universe_id)
+        universe_manifest = get_swing_universe_manifest(universe_id)
 
     # Remove duplicates while preserving order.
     symbols = list(dict.fromkeys(
@@ -558,12 +644,12 @@ def run_stock_screener(
 
     print(f"Stocks to scan: {len(symbols)}")
     print(f"Historical period: {period}")
-    print(f"Universe file: {UNIVERSE_FILE}")
+    print(f"Universe: {universe_manifest.get('index') if universe_manifest else 'custom/unverified'}")
 
     # Fetch benchmark once.
     print("\nFetching Nifty 50 benchmark data...")
 
-    benchmark_df = fetch_close_prices(INDEX_SYMBOL, period=period)
+    benchmark_df = fetch_kite_close_series(INDEX_SYMBOL, period=period)
 
     if benchmark_df is None or benchmark_df.empty:
         raise ValueError(
@@ -618,7 +704,7 @@ def run_stock_screener(
             )
 
             row = extract_screening_row(
-                technical_result
+                technical_result, risk_config=risk_config
             )
             row["market_regime"] = regime["classification"]
             row["market_regime_as_of"] = regime["as_of"]
@@ -673,7 +759,9 @@ def run_stock_screener(
     # Save output files.
     all_file, candidate_file = save_results(results)
     metadata_file = save_scan_metadata(
-        all_file, candidate_file, expected_date, benchmark_date, results
+        all_file, candidate_file, expected_date, benchmark_date, results,
+        universe_manifest=universe_manifest,
+        universe_id=universe_id,
     )
 
     # Advance the local simulated trade book only on a fully fresh scan.

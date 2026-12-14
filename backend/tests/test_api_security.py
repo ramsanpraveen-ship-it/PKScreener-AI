@@ -48,8 +48,11 @@ class ApiSecurityTests(unittest.IsolatedAsyncioTestCase):
             for path in ("/api/kite/health", "/api/kite/quality", "/api/kite/historical",
                          "/api/kite/instruments/refresh", "/api/kite/stream",
                          "/api/kite/stream/start", "/api/kite/stream/stop",
-                         "/api/kite/stream/observations", "/api/forward-paper/live-monitor",
-                         "/api/kite/classifications/refresh", "/api/forward-paper/risk-profile"):
+                         "/api/kite/stream/observations", "/api/kite/stream/intraday",
+                         "/api/live-swing", "/api/forward-paper/live-monitor",
+                         "/api/kite/classifications/refresh", "/api/forward-paper/risk-profile",
+                         "/api/forward-paper/risk-config", "/api/forward-paper/risk-config/audit",
+                         "/api/trade-ledger"):
                 denied = await require_local_api_token(self.request(path=path), self.next_response)
                 allowed = await require_local_api_token(
                     self.request(path=path, headers={"Authorization": "Bearer test-secret"}), self.next_response

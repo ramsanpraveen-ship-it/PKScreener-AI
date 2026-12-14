@@ -5,7 +5,7 @@ from backend.app.main import forward_paper_live_monitor
 
 
 class ForwardPaperMonitorTests(unittest.TestCase):
-    def test_fresh_quote_only_labels_stop_or_target_threshold(self):
+    def test_fresh_quote_labels_simulated_stop_exit(self):
         book = {"trades": [{"status": "OPEN", "symbol": "INFY", "quantity": 2,
                            "entry_price": 100, "stop_loss": 95, "target_price": 110}]}
         with patch("backend.app.main.get_forward_book", return_value=book), \
@@ -14,8 +14,8 @@ class ForwardPaperMonitorTests(unittest.TestCase):
              ]), \
              patch("backend.app.main.kite_live_stream.status", return_value={"state": "LIVE"}):
             result = forward_paper_live_monitor()
-        self.assertEqual(result["positions"][0]["state"], "AT_OR_BELOW_STOP")
-        self.assertTrue(result["thresholds_are_alerts_not_fills"])
+        self.assertEqual(result["positions"][0]["state"], "STOP_EXIT_SIMULATED")
+        self.assertTrue(result["automatic_paper_exits"])
         self.assertFalse(result["live_orders_enabled"])
 
     def test_stale_or_missing_quotes_do_not_emit_threshold_crossings(self):

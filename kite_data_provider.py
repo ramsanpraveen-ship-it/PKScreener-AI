@@ -184,7 +184,9 @@ class KiteDataProvider:
             required = {"instrument_token", "exchange", "tradingsymbol", "name", "instrument_type", "segment", "expiry", "strike", "lot_size", "tick_size"}
             if not required.issubset(frame.columns):
                 raise KiteMarketDataError("DATA_QUALITY_ERROR", "Kite instrument master is missing required columns.")
-            frame = frame.loc[(frame.exchange == "NSE") & (frame.segment == "NSE")].copy()
+            # Keep NSE cash equities and indices. The scanner needs the Nifty
+            # 50 index history from the same provider as its constituent data.
+            frame = frame.loc[(frame.exchange == "NSE") & (frame.segment.isin({"NSE", "INDICES"}))].copy()
             frame["retrieved_at_utc"] = datetime.now(timezone.utc).isoformat()
             frame["source"] = "kite_connect"
             self._instruments_cache = frame.copy()
@@ -193,7 +195,10 @@ class KiteDataProvider:
 
     def _resolve_token(self, symbol: str) -> int:
         instruments = self.get_instruments()
-        match = instruments.loc[instruments.tradingsymbol.astype(str).str.upper() == symbol.strip().upper()]
+        normalized = symbol.strip().upper()
+        aliases = {"^NSEI": "NIFTY 50", "NIFTY50": "NIFTY 50"}
+        normalized = aliases.get(normalized, normalized)
+        match = instruments.loc[instruments.tradingsymbol.astype(str).str.upper() == normalized]
         if len(match) != 1:
             raise KiteMarketDataError("INSTRUMENT_NOT_FOUND", f"No unique current NSE instrument found for {symbol}.")
         return int(match.iloc[0].instrument_token)
@@ -346,6 +351,11 @@ class MarketDataRepository:
     @staticmethod
     def _safe_symbol(symbol: str) -> str:
         normalized = symbol.strip().upper()
+        # Use one filesystem-safe archive key for the Nifty 50 index's
+        # aliases while preserving the original spelling for Kite lookup.
+        normalized = {"^NSEI": "NIFTY50", "NIFTY 50": "NIFTY50", "NIFTY50": "NIFTY50"}.get(
+            normalized, normalized
+        )
         if not normalized or any(char not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789&.-_" for char in normalized):
             raise ValueError("symbol contains unsupported characters")
         return normalized

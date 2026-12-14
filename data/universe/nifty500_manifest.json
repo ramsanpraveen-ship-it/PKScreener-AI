@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "universe_id": "NIFTY500",
+  "index": "NIFTY 500",
+  "expected_constituents": 500,
+  "constituent_count": 495,
+  "series": "EQ",
+  "source_url": "LEGACY_LOCAL_NIFTY500_CACHE",
+  "response_url": "LEGACY_LOCAL_NIFTY500_CACHE",
+  "source_type": "LEGACY_OFFICIAL_DOWNLOADER_CACHE_SOURCE_URL_UNRECORDED",
+  "retrieved_at_utc": "2026-11-26T18:40:45+00:00",
+  "raw_archive": "nifty500_constituents_20261207T093253Z_source.csv",
+  "raw_sha256": "31b764a95cc03ad1d7ddb6c42340de9125ed2c78b3d436bf0dbc8440e4e38c5e",
+  "normalized_sha256": "0a4f4487122598b43fb8b565716c7ece7187aeefbc4ee9d6293d6af9c40ecb23",
+  "membership_scope": "current snapshot only; not point-in-time history",
+  "official_membership_adjustments": [
+    {
+      "symbol": "DUMMYHEG",
+      "effective_date": "2026-12-07",
+      "notice_url": "https://www.niftyindices.com/Press_Release/ind_prs03122026.pdf"
+    }
+  ]
+}

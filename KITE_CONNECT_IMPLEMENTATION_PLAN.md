@@ -71,9 +71,12 @@ dated amendments, Muhurat sessions, and special Saturday/Sunday sessions. The
 official six-year Nifty 50 price/TRI archive and a six-year TCS Kite archive
 each contain 1,487 sessions matching the calendar exactly. Kite bars remain
 unadjusted and current-token mapped; the TCS series is not backtest eligible.
-The running local API predates the calendar extension and needs a controlled
-restart plus fresh login to verify the updated provider path. 2027 remains
-unsupported until its official calendar is published and reconciled.
+The local API now runs the calendar and stream source updates. The read-only
+WebSocket reached LIVE for TCS, INFY, and RELIANCE with three accepted ticks
+and zero reconnects; broker orders remain disabled. A fresh instrument-master
+refresh currently returns HTTP 429, so bulk history requests remain gated and
+the six-hour provider cache is not yet populated. 2027 remains unsupported
+until its official calendar is published and reconciled.
 
 Kite's current master is a current listing snapshot only. It cannot recover
 delisted instruments or point-in-time membership. Provider candles are kept
@@ -81,16 +84,17 @@ unadjusted; the quality layer can flag large gaps and unusual volume but cannot
 resolve splits, bonuses, dividends, symbol changes, or historical membership.
 These data remain outside the existing strategy/backtest.
 
-The live dashboard still polls the full quote endpoint once per minute. A
-separate read-only WebSocket monitor now supports bounded subscriptions to
-current NSE EQ instruments, quote-mode ticks, SDK reconnect/resubscribe,
-out-of-order/future timestamp rejection, stale-feed health, and a local JSONL
-quote audit trail. Timestamped ticks now aggregate into separate observed
-one-minute OHLC records when the next minute arrives; bars flushed on stop are
-marked incomplete. The dashboard compares fresh quotes with open paper
-stop/target levels as alerts only. Tick coverage can be incomplete, and neither
-bars nor alerts affect strategy signals, paper accounting, or canonical daily
-history.
+The read-only WebSocket monitor subscribes the verified Nifty 100 and paper
+positions in full mode, with SDK reconnect/resubscribe, timestamp validation,
+per-instrument stale-feed health, and a local JSONL tick audit trail. Kite's
+full-mode exchange timestamps and cumulative volume feed separate observed
+one-, five-, and fifteen-minute OHLCV bars; incomplete bars flushed on stop
+remain explicitly incomplete. A stale daily scan starts a background refresh
+of the full two-year Nifty 100 and Nifty 50 history through Kite Historical API.
+Live daily setups and one-minute confirmations can advance the paper journal;
+intraday bars remain tick-observed rather than exchange-authoritative candles.
+Current Kite historical archives remain unadjusted and ineligible for
+historical backtesting.
 
 The `adaptive_risk_v1` planner defines configurable 0.25%,
 0.50%, and 0.75% risk tiers with cost-aware sizing, current-equity budgets,
@@ -131,11 +135,11 @@ was archived (10,371 rows). A bounded INFY request returned 11 daily candles
 for 26 November–10 December 2021; those candles are explicitly unadjusted,
 calendar coverage was unverified, and they are not backtest eligible. Attempts
 to extend across the 180-day chunk boundaries exposed repeated daily candles.
-The chunk cursor now advances by calendar date for daily bars and has a
-regression test; the already-running local API has not been restarted to load
-that fix, so the real-history probe must be repeated after restart. The check
-occurred after the NSE session, so no live-session WebSocket validation has
-been completed.
+The chunk cursor now advances by calendar date for daily bars. On 1 December,
+the current local API was restarted, the declared `kiteconnect==5.2.2` client
+was installed in the project virtual environment, and an authenticated
+read-only WebSocket was verified with live ticks. Instrument-master refresh
+still receives HTTP 429, so the full-range ingest cannot safely resume yet.
 
 The existing 2026 membership reversal now uses source-attributed dated events
 in `nifty500_membership.py`; older semi-annual and ad-hoc changes still need to
@@ -152,3 +156,11 @@ test_kite_market_data test_kite_live_stream test_strategy_baseline -v`,
 backend/tests -v`, and `npm run build` from `frontend/`. The system Python does
 not include pandas; use the repository virtual environment. No live Kite
 credentials or provider requests are needed by the tests.
+
+## Live swing analysis increment (7 December 2026)
+
+- File audit: `kite_market_data.py` owns secure daily Kite auth; `kite_data_provider.py` owns bounded REST history and instrument mapping; `kite_live_stream.py` already handled quote WebSocket lifecycle and open-position exit callbacks; `technical_engine.py`/`stock_screener.py` use completed daily candles only; `forward_paper.py` writes `forward_trades`; `frontend/src/App.tsx` preserves the five existing navigation pages.
+- Gap found: manual stream defaulted to three symbols, intraday bars were one-minute observations only, the Nifty 100 was not auto-subscribed, and scanner strategy inputs excluded live prices. Queued limit touches were recorded but did not create live paper fills.
+- Implemented: automatic Nifty 100 EQ subscriptions reuse the current instrument snapshot; WebSocket ticks now aggregate 1/5/15-minute OHLC and cumulative-volume deltas, reject duplicate/out-of-order ticks, persist observations and restore the current session after a restart; instrument-level freshness feeds live health.
+- Implemented: protected `/api/live-swing` overlays live quotes and completed one-minute candle/volume checks on up to 10 core-qualified daily setups. The existing Scanner page shows feed/auth/subscription health, live price, pivot, volume, status and timestamps. Live queued fills and confirmed `SETUP_WATCH` fills write to the existing forward book after configured risk/capital/idempotency gates; stop/target quote exits continue using the same ledger. No broker order endpoints were enabled.
+- Runtime gate: the latest local full-universe scan is still dated 30 November 2026 while the expected completed session is 4 December. The live scanner therefore fails closed until a fresh daily full-universe scan is available. New code still requires a backend restart, authenticated Nifty 100 live-feed verification, a paper-entry/exit scenario, full test suites and frontend build before live-session acceptance can be claimed.

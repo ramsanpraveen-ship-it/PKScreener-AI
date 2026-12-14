@@ -1,14 +1,27 @@
 export type Candidate = {
+  rank?: string | number;
   symbol: string;
+  pattern?: string;
   candidate_status: string;
+  setup_quality_score?: string | number | null;
   latest_price: string | number | null;
   trend_conditions_passed: string | number | null;
   relative_strength: string | number | null;
+  relative_strength_percentile?: string | number | null;
+  market_regime?: string | null;
   breakout_status: string;
   rejection_reasons: string;
+  qualification_reason?: string;
+  entry_trigger_status?: string;
+  entry_logic?: string; stop_logic?: string; target_logic?: string;
+  invalidation_conditions?: string; cost_assumption?: string;
   entry_reference?: string | number | null; stop_loss?: string | number | null;
+  entry_range_low?: string | number | null; entry_range_high?: string | number | null;
   target_price?: string | number | null; planned_quantity?: string | number | null;
+  risk_budget?: string | number | null; risk_per_share_after_costs?: string | number | null;
+  expected_net_reward_risk?: string | number | null; capital_allocation?: string | number | null;
   confidence_pct?: string | number | null; eligible_for_paper?: string | boolean;
+  feature_snapshot_json?: string | null;
 };
 
 export type Position = {
@@ -26,6 +39,7 @@ export type Position = {
 };
 
 export type Dashboard = {
+  swing_universe: { universe_id: string; label: string; constituent_count: number; verified: boolean; retrieved_at_utc: string | null; source_type?: string | null; membership_effective_date?: string | null };
   freshness: {
     status: string;
     expected_session: string;
@@ -57,23 +71,34 @@ export type PaperTrade = {
 };
 
 export type ForwardTrade = {
-  id: number; symbol: string; signal_date: string; signal_rank: number; confidence_pct: number;
-  reference_close: number; stop_loss: number; target_price: number; status: string;
+  id: number | string; symbol: string; signal_date: string; signal_rank: number; confidence_pct: number;
+  strategy_version?: string | null; market_regime?: string | null;
+  reference_close: number; stop_loss: number; target_price: number | null; status: string;
   quantity: number; entry_date: string | null; entry_price: number | null;
+  planned_quantity?: number; entry_fill_status?: string | null; unfilled_quantity?: number | null;
   exit_date: string | null; exit_price: number | null; exit_reason: string | null;
-  fees: number; net_pnl: number | null; mark_price: number | null; unrealized_pnl: number | null; holding_sessions: number;
+  fees: number | null; slippage: number | null; net_pnl: number | null; gross_pnl_before_costs?: number | null;
+  accounting_basis?: string; record_source?: string; signal_date_is_entry_proxy?: boolean;
+  possible_duplicate_across_legacy_stores?: boolean;
+  possible_duplicate_ids?: string[]; duplicate_conflict_fields?: string[];
+  mark_price: number | null; unrealized_pnl: number | null; holding_sessions: number | null;
   risk_profile_version: string | null; risk_profile_status: string | null; risk_tier: string | null;
   risk_budget: number | null; planned_risk: number | null; actual_risk: number | null;
   setup_quality_score: number | null; sector: string | null; correlation_group: string | null;
-  dividend_cash: number;
+  dividend_cash: number | null;
 };
 export type ForwardBook = {
   summary: { sessions_processed: number; queued_trades: number; open_trades: number;
     closed_trades: number; win_rate_percent: number | null; profit_factor: number | string | null; average_win_loss_ratio: number | null;
     max_drawdown_percent: number; net_realized_pnl: number; unrealized_pnl: number; costs_included: boolean; slippage_bps_per_side: number;
     brokerage_assumption: string; live_orders_placed: false; mode: string; risk_profile: string; risk_rejections: number;
+    risk_limits: { daily_loss_limit_pct: number; max_drawdown_limit_pct: number; max_entries_per_day: number; minimum_net_reward_risk: number; maximum_holding_sessions: number };
+    circuit_breaker: string | null;
     dividend_cash_credited: number; dividend_action_count: number; dividend_coverage_status: string; total_return_verified: false };
   trades: ForwardTrade[]; sessions: { session_date: string; queued: number; opened: number; closed: number }[];
+  entry_trigger_observations?: { trade_id: number; symbol: string; observed_at_utc: string; observed_price: number;
+    entry_limit: number; trigger: string; fill_status: string; source: string;
+    assumed_fill_price?: number | null; filled_quantity?: number | null }[];
   latest_session: string | null; eligible_setups: { id: number; symbol: string; signal_date: string;
     reference_close: number; stop_loss: number; target_price: number; planned_quantity: number;
     confidence_pct: number; relative_strength: number; status: string; risk_profile_version: string | null;
@@ -81,11 +106,21 @@ export type ForwardBook = {
     actual_risk: number | null; setup_quality_score: number | null; sector: string | null;
     correlation_group: string | null; exit_reason: string | null }[];
 };
+export type PaperRiskConfig = {
+  starting_capital: number; max_deployment: number; max_positions: number; max_position_value: number;
+  reduced_risk_pct: number; standard_risk_pct: number; exceptional_risk_pct: number;
+  max_risk_per_trade_pct: number; max_aggregate_open_risk_pct: number;
+  daily_loss_limit_pct: number; max_drawdown_limit_pct: number; max_entries_per_day: number;
+  minimum_net_reward_risk: number; maximum_holding_sessions: number;
+  automatic_paper_trading_enabled: boolean;
+  allow_live_orders: false; paper_trading_only: true; require_manual_approval: false;
+};
 
 export type HistoricalReplay = {
   available: boolean;
   metrics: Record<string, unknown> | null;
   assumptions: Record<string, string>;
+  data_manifest?: { universe_scope?: string; coverage_start?: string; coverage_end?: string; performance_start?: string; performance_end?: string };
   trades: Record<string, string>[];
   equity_curve: Record<string, string>[];
   live_orders_placed?: false;
@@ -147,6 +182,32 @@ export type LiveMarket = {
   }[];
 };
 
+export type LiveSwingScan = {
+  status: string; market_open: boolean; expected_daily_session: string | null;
+  universe_id?: string; universe_label?: string; universe_count?: number;
+  historical_scan_status: string; historical_scan_message?: string;
+  daily_scan_created_at?: string | null; last_historical_sync_at?: string | null;
+  daily_scan_refresh?: { status: string; universe_id?: string; started_at?: string | null; completed_at?: string | null;
+    expected_session?: string | null; error?: string | null; historical_scan_status?: string; queued_universe_id?: string;
+    latest_data_date?: string | null; qualified_candidates?: number };
+  subscription_error?: string | null;
+  kite_auth?: { configured: boolean; authenticated: boolean };
+  setup_count: number; live_orders_enabled: false;
+  stream: KiteStreamStatus & { receiving_instruments: number; stale_instruments: number };
+  setups: (Candidate & {
+    live_price: number | null; previous_close: number | null; change_pct: number | null;
+    live_volume: number | null; average_daily_volume_20d: number | null;
+    live_volume_ratio_vs_20d_daily_avg: number | null; pivot_price: number | null;
+    breakout_level: number | null;
+    price_extension_pct: number | null; completed_1m_close_position: number | null;
+    completed_1m_close?: number | null; completed_1m_age_seconds?: number | null;
+    completed_1m_complete?: boolean; completed_1m_close_at_or_above_trigger?: boolean;
+    completed_1m_close_strength_pass?: boolean;
+    completed_1m_timestamp: string | null; quote_age_seconds: number | null;
+    last_update: string | null; live_status: string; price_state: string;
+  })[];
+};
+
 export type KiteConnectUrl = { login_url: string; redirect_url: string };
 
 export type KiteHealth = {
@@ -169,7 +230,7 @@ export type KiteHealth = {
 export type KiteStreamStatus = {
   state: string; connected: boolean; subscribed_symbols: number; symbols: string[];
   last_tick_age_seconds: number | null; accepted_tick_count: number; reconnect_count: number;
-  last_error: string | null; source: string; mode: string; live_orders_enabled: false;
+  last_error: string | null; source: string; mode: string; live_orders_enabled: false; stream_started?: boolean;
 };
 export type KiteMinuteObservation = {
   symbol: string; instrument_token: number; minute_utc: string;
@@ -183,7 +244,7 @@ export type KiteStreamObservations = {
 export type LivePaperMonitor = {
   positions: { symbol: string; quantity: number; entry_price: number; stop_loss: number;
     target_price: number; last_price: number | null; quote_age_seconds: number | null; state: string }[];
-  quote_state: string; read_only: true; thresholds_are_alerts_not_fills: true; live_orders_enabled: false;
+  quote_state: string; automatic_paper_exits: true; quote_crossings_are_simulated_fills: true; live_orders_enabled: false;
 };
 
 export type KiteHistoryRequest = { symbol: string; interval: string; start_date: string; end_date: string };
@@ -260,6 +321,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   dashboard: () => request<Dashboard>('/api/dashboard'),
+  swingUniverse: () => request<{universe_id: string; label: string; constituent_count: number; verified: boolean;
+    retrieved_at_utc: string | null; source_type?: string | null; membership_effective_date?: string | null; available_universes: {universe_id: string; label: string; constituent_count: number}[]}>('/api/swing-universe'),
+  setSwingUniverse: (universe_id: string) => request<{universe_id: string; label: string; constituent_count: number;
+    verified: boolean; retrieved_at_utc: string | null; source_type?: string | null; membership_effective_date?: string | null; changed: boolean; message: string; subscription_error?: string | null;
+    daily_scan_refresh?: {status: string; error?: string | null; universe_id?: string; queued_universe_id?: string} | null}>('/api/swing-universe', {
+      method: 'PUT', body: JSON.stringify({universe_id}),
+    }),
   addWatchlist: (symbol: string) => request('/api/watchlist', {
     method: 'POST', body: JSON.stringify({ symbol }),
   }),
@@ -276,9 +344,13 @@ export const api = {
   }),
   paperTrades: () => request<PaperTradeBook>('/api/paper-trades'),
   forwardPaper: () => request<ForwardBook>('/api/forward-paper'),
+  tradeLedger: () => request<{records: ForwardTrade[]; record_count: number; legacy_records_net_pnl_included: false;
+    legacy_records_refreshed: boolean; live_orders_placed: false; forward_book: ForwardBook}>('/api/trade-ledger'),
   historicalBacktest: () => request<HistoricalReplay>('/api/backtest'),
   strategyIntelligence: () => request<StrategyIntelligenceReport>('/api/strategy-intelligence'),
   liveMarket: (force = false) => request<LiveMarket>(`/api/live-market${force ? '?force=true' : ''}`),
+  liveSwing: () => request<LiveSwingScan>('/api/live-swing'),
+  refreshLiveSwingDaily: () => request<NonNullable<LiveSwingScan['daily_scan_refresh']>>('/api/live-swing/refresh-daily', { method: 'POST' }),
   kiteConnect: () => request<KiteConnectUrl>('/api/kite/connect'),
   kiteHealth: () => request<KiteHealth>('/api/kite/health'),
   refreshKiteInstruments: () => request('/api/kite/instruments/refresh', { method: 'POST' }),
@@ -298,10 +370,15 @@ export const api = {
   startKiteStream: (symbols: string[]) => request<KiteStreamStatus>('/api/kite/stream/start', {
     method: 'POST', body: JSON.stringify({ symbols }),
   }),
+  ensureKitePaperStream: () => request<KiteStreamStatus & { paper_position_symbols: string[]; paper_entry_symbols: string[]; automatic_monitoring: boolean }>(
+    '/api/kite/stream/ensure-paper-positions', { method: 'POST' },
+  ),
   stopKiteStream: () => request<KiteStreamStatus>('/api/kite/stream/stop', { method: 'POST' }),
   setForwardPaperMode: (mode: string) => request<{mode: string}>('/api/forward-paper/mode', { method: 'PUT', body: JSON.stringify({mode}) }),
   setForwardPaperRiskProfile: (risk_profile: string) => request<{risk_profile: string; manual_approval_required: boolean}>('/api/forward-paper/risk-profile', { method: 'PUT', body: JSON.stringify({risk_profile}) }),
-  approveForwardTrade: (id: number) => request(`/api/forward-paper/${id}/approve`, { method: 'POST', body: JSON.stringify({manual_confirmation: true}) }),
+  forwardPaperRiskConfig: () => request<PaperRiskConfig>('/api/forward-paper/risk-config'),
+  updateForwardPaperRiskConfig: (config: Partial<PaperRiskConfig>) => request<PaperRiskConfig>('/api/forward-paper/risk-config', { method: 'PUT', body: JSON.stringify(config) }),
+  forwardPaperRiskAudit: () => request<{changes: {changed_at: string; source: string; changes: Record<string, {from: unknown; to: unknown}>}[]}>('/api/forward-paper/risk-config/audit'),
   addPaperTrade: (data: object) => request('/api/paper-trades', {
     method: 'POST', body: JSON.stringify(data),
   }),
