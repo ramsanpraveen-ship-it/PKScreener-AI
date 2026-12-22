@@ -4,7 +4,7 @@ import {
   Table, TableBody, TableCell, TableHead, TableRow, TextField, Typography,
 } from '@mui/material';
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
-import { api, type Dashboard, type ForwardBook, type ForwardTrade, type HistoricalReplay, type KiteHistoryResult, type PaperRiskConfig } from './api';
+import { api, type Dashboard, type ForwardBook, type ForwardTrade, type HistoricalReplay, type IntradayRiskConfig, type KiteHistoryResult, type PaperRiskConfig } from './api';
 import LiveMarket from './LiveMarket';
 
 const money = (value: number | null | undefined) => value == null || !Number.isFinite(value)
@@ -17,6 +17,9 @@ const exchangeDate = (value: Date) => {
   return `${parts.year}-${parts.month}-${parts.day}`;
 };
 const strategyOf = (trade: ForwardTrade) => trade.strategy_version ?? 'baseline_v1';
+const tradingModeOf = (trade: ForwardTrade) => trade.trading_mode ??
+  (String(trade.strategy_version ?? '').startsWith('intraday:') ? 'intraday' : 'swing');
+const tradeDate = (value: string | null | undefined) => value ? String(value).slice(0, 10) : '';
 const hasVerifiedNetPnl = (trade: ForwardTrade) => trade.net_pnl != null && trade.accounting_basis === 'NET_AFTER_COSTS';
 
 function Panel({ title, children }: { title: string; children: ReactNode }) {
@@ -50,6 +53,7 @@ function usePaperBook() {
 
 export function PnlCalendar() {
   const { book, error } = usePaperBook();
+  const [tradingMode, setTradingMode] = useState('ALL');
   const [month, setMonth] = useState(() => new Date(new Date().getFullYear(), new Date().getMonth(), 1));
   const [selected, setSelected] = useState('');
   const days = useMemo(() => {
@@ -60,25 +64,31 @@ export function PnlCalendar() {
       const day = new Date(start); day.setDate(start.getDate() + index); return day;
     });
   }, [month]);
+  const modeTrades = (book?.trades ?? []).filter(trade =>
+    tradingMode === 'ALL' || tradingModeOf(trade) === tradingMode.toLowerCase());
   const daily = useMemo(() => {
     const result = new Map<string, ForwardTrade[]>();
-    for (const trade of book?.trades ?? []) {
-      if (trade.status !== 'CLOSED' || !trade.exit_date || !hasVerifiedNetPnl(trade)) continue;
-      result.set(trade.exit_date, [...(result.get(trade.exit_date) ?? []), trade]);
+    for (const trade of modeTrades) {
+      if (trade.status !== 'CLOSED' || !trade.exit_date || !hasVerifiedNetPnl(trade)
+          ) continue;
+      const day = tradeDate(trade.exit_date);
+      result.set(day, [...(result.get(day) ?? []), trade]);
     }
     return result;
-  }, [book]);
+  }, [modeTrades]);
   const dailyRecords = useMemo(() => {
     const result = new Map<string, ForwardTrade[]>();
-    for (const trade of book?.trades ?? []) if (trade.status === 'CLOSED' && trade.exit_date)
-      result.set(trade.exit_date, [...(result.get(trade.exit_date) ?? []), trade]);
+    for (const trade of modeTrades) if (trade.status === 'CLOSED' && trade.exit_date) {
+      const day = tradeDate(trade.exit_date);
+      result.set(day, [...(result.get(day) ?? []), trade]);
+    }
     return result;
-  }, [book]);
+  }, [modeTrades]);
   const prefix = `${month.getFullYear()}-${String(month.getMonth() + 1).padStart(2, '0')}`;
-  const closedRecords = (book?.trades ?? []).filter(t => t.status === 'CLOSED' && t.exit_date?.startsWith(prefix));
+  const closedRecords = modeTrades.filter(t => t.status === 'CLOSED' && tradeDate(t.exit_date).startsWith(prefix));
   const closed = closedRecords.filter(hasVerifiedNetPnl);
   const monthEnd = calendarDate(new Date(month.getFullYear(), month.getMonth() + 1, 0));
-  const cumulativePnl = (book?.trades ?? []).filter(t => t.status === 'CLOSED' && hasVerifiedNetPnl(t) && t.exit_date && t.exit_date <= monthEnd)
+  const cumulativePnl = modeTrades.filter(t => t.status === 'CLOSED' && hasVerifiedNetPnl(t) && tradeDate(t.exit_date) && tradeDate(t.exit_date) <= monthEnd)
     .reduce((sum, t) => sum + (t.net_pnl ?? 0), 0);
   const monthly = closed.reduce((sum, trade) => sum + (trade.net_pnl ?? 0), 0);
   const wins = closed.filter(t => (t.net_pnl ?? 0) > 0).length;
@@ -89,6 +99,9 @@ export function PnlCalendar() {
 
   return <Panel title="P&L Calendar">
     {error && <Alert severity="warning">{error}</Alert>}
+    <Select size="small" value={tradingMode} onChange={event => setTradingMode(event.target.value)} sx={{ mb: 1 }}>
+      <MenuItem value="ALL">Combined Swing + Intraday</MenuItem><MenuItem value="SWING">Swing</MenuItem><MenuItem value="INTRADAY">Intraday</MenuItem>
+    </Select>
     <Stack direction="row" alignItems="center" spacing={1} sx={{ my: 2 }}>
       <Button onClick={() => setMonth(new Date(month.getFullYear(), month.getMonth() - 1, 1))}>Previous</Button>
       <Typography fontWeight={700} sx={{ minWidth: 150, textAlign: 'center' }}>{month.toLocaleString('en-US', { month: 'long', year: 'numeric' })}</Typography>
@@ -163,6 +176,7 @@ function TradeContextChart({ trade, history }: { trade: ForwardTrade; history: K
 export function TradeHistory() {
   const { book, error } = usePaperBook();
   const [status, setStatus] = useState('ALL'); const [outcome, setOutcome] = useState('ALL');
+  const [tradingMode, setTradingMode] = useState('ALL');
   const [strategy, setStrategy] = useState('ALL'); const [period, setPeriod] = useState('ALL');
   const [from, setFrom] = useState(''); const [to, setTo] = useState('');
   const [selectedTrade, setSelectedTrade] = useState<ForwardTrade | null>(null);
@@ -175,14 +189,15 @@ export function TradeHistory() {
   const effectiveFrom = period === 'DAILY' ? todayText : period === 'WEEKLY' ? weekStart
     : period === 'MONTHLY' ? `${todayText.slice(0, 7)}-01` : period === 'CUSTOM' ? from : '';
   const effectiveTo = ['DAILY', 'WEEKLY', 'MONTHLY'].includes(period) ? todayText : period === 'CUSTOM' ? to : '';
-  const recordDate = (trade: ForwardTrade) => trade.entry_date ?? trade.signal_date;
+  const recordDate = (trade: ForwardTrade) => tradeDate(trade.entry_date ?? trade.signal_date);
   const strategies = [...new Set((book?.trades ?? []).map(strategyOf))];
   const trades = useMemo(() => (book?.trades ?? []).filter(t =>
     (status === 'ALL' || (status === 'OPEN' ? t.status === 'OPEN' : t.status === 'CLOSED'))
     && (outcome === 'ALL' || (t.status === 'CLOSED' && hasVerifiedNetPnl(t) && (outcome === 'WIN' ? Number(t.net_pnl) > 0 : Number(t.net_pnl) < 0)))
     && (strategy === 'ALL' || strategyOf(t) === strategy)
+    && (tradingMode === 'ALL' || tradingModeOf(t) === tradingMode.toLowerCase())
     && (!effectiveFrom || recordDate(t) >= effectiveFrom) && (!effectiveTo || recordDate(t) <= effectiveTo)),
-  [book, status, outcome, strategy, effectiveFrom, effectiveTo]);
+  [book, status, outcome, strategy, tradingMode, effectiveFrom, effectiveTo]);
   const resultLabel = (trade: ForwardTrade) => hasVerifiedNetPnl(trade) ? `${money(trade.net_pnl)} net`
     : trade.net_pnl != null ? `${money(trade.net_pnl)} · ${trade.accounting_basis ?? 'basis unknown'}`
     : trade.gross_pnl_before_costs != null ? `${money(trade.gross_pnl_before_costs)} gross · costs unknown` : '—';
@@ -201,6 +216,7 @@ export function TradeHistory() {
   return <Panel title="Trade History">
     {error && <Alert severity="warning">{error}</Alert>}
     <Stack direction="row" spacing={1} flexWrap="wrap" sx={{ my: 2 }}>
+      <Select size="small" value={tradingMode} onChange={e => setTradingMode(e.target.value)}><MenuItem value="ALL">Swing + Intraday</MenuItem><MenuItem value="SWING">Swing</MenuItem><MenuItem value="INTRADAY">Intraday</MenuItem></Select>
       <Select size="small" value={period} onChange={e => setPeriod(e.target.value)}><MenuItem value="ALL">All dates</MenuItem><MenuItem value="DAILY">Daily</MenuItem><MenuItem value="WEEKLY">This week</MenuItem><MenuItem value="MONTHLY">This month</MenuItem><MenuItem value="CUSTOM">Custom dates</MenuItem></Select>
       <Select size="small" value={status} onChange={e => setStatus(e.target.value)}><MenuItem value="ALL">All states</MenuItem><MenuItem value="OPEN">Open</MenuItem><MenuItem value="CLOSED">Closed</MenuItem></Select>
       <Select size="small" value={outcome} onChange={e => setOutcome(e.target.value)}><MenuItem value="ALL">All results</MenuItem><MenuItem value="WIN">Winners</MenuItem><MenuItem value="LOSS">Losers</MenuItem></Select>
@@ -231,26 +247,31 @@ export function TradeHistory() {
 
 export function StrategyAnalytics({ startingCapital = 100_000 }: { startingCapital?: number }) {
   const { book, error } = usePaperBook(); const [historical, setHistorical] = useState<HistoricalReplay | null>(null);
+  const [intradayResearch, setIntradayResearch] = useState<Awaited<ReturnType<typeof api.intradayResearch>> | null>(null);
   useEffect(() => { void api.historicalBacktest().then(v => setHistorical(v.available && v.metrics ? v : null)).catch(() => setHistorical(null)); }, []);
+  useEffect(() => { void api.intradayResearch().then(setIntradayResearch).catch(() => setIntradayResearch(null)); }, []);
   const groups = useMemo(() => {
     const map = new Map<string, ForwardTrade[]>();
     for (const trade of book?.trades ?? []) {
       if (trade.status === 'CLOSED' && !hasVerifiedNetPnl(trade)) continue;
       if (trade.record_source?.startsWith('legacy_')) continue;
-      map.set(strategyOf(trade), [...(map.get(strategyOf(trade)) ?? []), trade]);
+      const key = `${tradingModeOf(trade)} · ${strategyOf(trade)}`;
+      map.set(key, [...(map.get(key) ?? []), trade]);
     }
     return [...map.entries()];
   }, [book]);
   const monthGroups = useMemo(() => {
     const map = new Map<string, ForwardTrade[]>();
-    for (const trade of book?.trades ?? []) if (trade.status === 'CLOSED' && hasVerifiedNetPnl(trade) && trade.exit_date)
-      map.set(`${strategyOf(trade)} · ${trade.exit_date.slice(0, 7)}`, [...(map.get(`${strategyOf(trade)} · ${trade.exit_date.slice(0, 7)}`) ?? []), trade]);
+    for (const trade of book?.trades ?? []) if (trade.status === 'CLOSED' && hasVerifiedNetPnl(trade) && trade.exit_date) {
+      const key = `${tradingModeOf(trade)} · ${strategyOf(trade)} · ${tradeDate(trade.exit_date).slice(0, 7)}`;
+      map.set(key, [...(map.get(key) ?? []), trade]);
+    }
     return [...map.entries()].sort(([a], [b]) => a.localeCompare(b));
   }, [book]);
   const regimeGroups = useMemo(() => {
     const map = new Map<string, ForwardTrade[]>();
     for (const trade of book?.trades ?? []) if (trade.status === 'CLOSED' && hasVerifiedNetPnl(trade)) {
-      const regime = trade.market_regime ?? 'UNCLASSIFIED';
+      const regime = `${tradingModeOf(trade)} · ${trade.market_regime ?? 'UNCLASSIFIED'}`;
       map.set(regime, [...(map.get(regime) ?? []), trade]);
     }
     return [...map.entries()].sort(([a], [b]) => a.localeCompare(b));
@@ -258,11 +279,27 @@ export function StrategyAnalytics({ startingCapital = 100_000 }: { startingCapit
   const distribution = useMemo(() => {
     const closed = (book?.trades ?? []).filter(t => t.status === 'CLOSED' && hasVerifiedNetPnl(t));
     const bands: [string, number, number][] = [['Under ₹500', 0, 500], ['₹500–₹2,000', 500, 2000], ['Over ₹2,000', 2000, Infinity]];
-    return bands.map(([label, low, high]) => ({ label, wins: closed.filter(t => (t.net_pnl ?? 0) > 0 && (t.net_pnl ?? 0) >= low && (t.net_pnl ?? 0) < high).length, losses: closed.filter(t => (t.net_pnl ?? 0) < 0 && Math.abs(t.net_pnl ?? 0) >= low && Math.abs(t.net_pnl ?? 0) < high).length }));
+    return (['swing', 'intraday'] as const).flatMap(mode => bands.map(([label, low, high]) => ({
+      label: `${mode} · ${label}`,
+      wins: closed.filter(t => tradingModeOf(t) === mode && (t.net_pnl ?? 0) > 0 && (t.net_pnl ?? 0) >= low && (t.net_pnl ?? 0) < high).length,
+      losses: closed.filter(t => tradingModeOf(t) === mode && (t.net_pnl ?? 0) < 0 && Math.abs(t.net_pnl ?? 0) >= low && Math.abs(t.net_pnl ?? 0) < high).length,
+    })));
   }, [book]);
   return <Panel title="Strategy Analytics">
     {error && <Alert severity="warning">{error}</Alert>}
     <Alert severity="warning" sx={{ mb: 2 }}>No strategy is currently validated for out-of-sample trading. Historical baseline and forward paper results below are separate; paper returns do not certify strategy performance.</Alert>
+    <Typography variant="h6">Intraday top-five research leaderboard</Typography>
+    <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>Selected: {intradayResearch?.accepted.length ?? 0} · maximum 5. Blank metrics mean the history is insufficient; no performance is inferred from tick-observed bars.</Typography>
+    <Table size="small"><TableHead><TableRow>{['Strategy', 'Trades', 'Win rate', 'Net P&L', 'Profit factor', 'Average win', 'Average loss', 'Expectancy', 'Max drawdown', 'Out-of-sample', 'Stocks', 'Status / rejection reason'].map(x => <TableCell key={x}>{x}</TableCell>)}</TableRow></TableHead><TableBody>
+      {(intradayResearch?.leaderboard ?? []).map(row => <TableRow key={row.strategy_id}>
+        <TableCell>{row.strategy_name}</TableCell><TableCell>{row.total_trades ?? '—'}</TableCell><TableCell>{row.win_rate_pct ?? '—'}</TableCell>
+        <TableCell>{row.net_profit ?? '—'}</TableCell><TableCell>{row.profit_factor ?? '—'}</TableCell><TableCell>{row.average_win ?? '—'}</TableCell>
+        <TableCell>{row.average_loss ?? '—'}</TableCell><TableCell>{row.expectancy ?? '—'}</TableCell><TableCell>{row.maximum_drawdown ?? '—'}</TableCell>
+        <TableCell>{row.out_of_sample == null ? '—' : String(row.out_of_sample)}</TableCell><TableCell>{row.stocks_tested ?? '—'}</TableCell>
+        <TableCell>{row.status} · {row.reason}</TableCell>
+      </TableRow>)}
+      {!intradayResearch?.leaderboard.length && <TableRow><TableCell colSpan={12} align="center">Intraday strategy research is unavailable.</TableCell></TableRow>}
+    </TableBody></Table>
     <Typography variant="caption" color="text.secondary">Legacy manual records remain visible in Trade History and are excluded here because their strategy, fees, and slippage provenance is incomplete.</Typography>
     <Typography variant="h6">Forward paper by version</Typography>
     <Table size="small"><TableHead><TableRow>{['Version', 'Closed', 'Wins', 'Losses', 'Win rate', 'Net P&L', 'Avg win', 'Avg loss', 'Expectancy', 'Profit factor', 'Avg R', 'Max drawdown', 'Average hold', 'Open'].map(x => <TableCell key={x}>{x}</TableCell>)}</TableRow></TableHead><TableBody>
@@ -307,6 +344,7 @@ export function SettingsPage({ dashboard, onUniverseChange }: { dashboard: Dashb
   const [health, setHealth] = useState<Record<string, unknown> | null>(null);
   const [riskProfile, setRiskProfile] = useState('baseline_fixed_v1');
   const [riskConfig, setRiskConfig] = useState<PaperRiskConfig | null>(null);
+  const [intradayRiskConfig, setIntradayRiskConfig] = useState<IntradayRiskConfig | null>(null);
   const [audit, setAudit] = useState<{ changed_at: string; source: string; changes: Record<string, { from: unknown; to: unknown }> }[]>([]);
   const [message, setMessage] = useState(''); const [messageError, setMessageError] = useState(false);
   const [marketToolsOpen, setMarketToolsOpen] = useState(false);
@@ -317,6 +355,7 @@ export function SettingsPage({ dashboard, onUniverseChange }: { dashboard: Dashb
     void api.swingUniverse().then(setSwingUniverse).catch(() => setSwingUniverse(null));
     void api.forwardPaper().then(v => setRiskProfile(v.summary.risk_profile));
     void api.forwardPaperRiskConfig().then(setRiskConfig).catch(reason => setMessage(reason instanceof Error ? reason.message : 'Risk settings unavailable.'));
+    void api.intradayRiskConfig().then(setIntradayRiskConfig).catch(reason => setMessage(reason instanceof Error ? reason.message : 'Intraday risk settings unavailable.'));
     void api.forwardPaperRiskAudit().then(value => setAudit(value.changes)).catch(() => setAudit([]));
   }, []);
   const setRisk = async (value: string) => {
@@ -333,6 +372,17 @@ export function SettingsPage({ dashboard, onUniverseChange }: { dashboard: Dashb
       setMessageError(false); setMessage('Validated risk settings saved and logged.');
     }
     catch (reason) { setMessageError(true); setMessage(reason instanceof Error ? reason.message : 'Could not save risk settings.'); }
+  };
+  const changeIntradayNumber = (key: keyof IntradayRiskConfig, value: string) =>
+    setIntradayRiskConfig(old => old ? { ...old, [key]: Number(value) } : old);
+  const saveIntradayConfig = async () => {
+    if (!intradayRiskConfig) return;
+    try {
+      setIntradayRiskConfig(await api.updateIntradayRiskConfig(intradayRiskConfig));
+      setMessageError(false); setMessage('Separate intraday risk settings saved.');
+    } catch (reason) {
+      setMessageError(true); setMessage(reason instanceof Error ? reason.message : 'Could not save intraday risk settings.');
+    }
   };
   const changeSwingUniverse = async (universeId: string) => {
     setUniverseBusy(true); setMessage('Verifying constituents and switching the swing scanner…');
@@ -356,6 +406,16 @@ export function SettingsPage({ dashboard, onUniverseChange }: { dashboard: Dashb
     ['max_drawdown_limit_pct', 'Maximum drawdown (%)'], ['max_entries_per_day', 'Maximum entries per day'],
     ['minimum_net_reward_risk', 'Minimum net reward-to-risk'], ['maximum_holding_sessions', 'Maximum holding sessions'],
   ];
+  const intradayFields: [keyof IntradayRiskConfig, string][] = [
+    ['starting_capital', 'Intraday starting capital (₹)'], ['max_deployment', 'Intraday deployment cap (₹)'],
+    ['max_positions', 'Maximum concurrent positions'], ['max_position_value', 'Maximum position value (₹)'],
+    ['minimum_average_daily_traded_value', 'Minimum average daily traded value (₹)'],
+    ['maximum_spread_pct', 'Maximum spread (%)'],
+    ['reduced_risk_pct', 'Reduced risk (%)'], ['standard_risk_pct', 'Standard risk (%)'],
+    ['exceptional_risk_pct', 'Exceptional risk (%)'], ['max_risk_per_trade_pct', 'Maximum risk per trade (%)'],
+    ['max_aggregate_risk_pct', 'Maximum aggregate risk (%)'], ['daily_loss_limit_pct', 'Daily loss limit (%)'],
+    ['max_entries_per_day', 'Maximum entries per day'], ['minimum_net_reward_risk', 'Minimum net reward-to-risk'],
+  ];
   return <Panel title="Settings">
     <Alert severity="info" sx={{ mb: 2 }}>Paper trading only. Broker order placement is disabled and cannot be activated here.</Alert>
     {message && <Alert severity={messageError ? 'warning' : 'success'} sx={{ mb: 2 }}>{message}</Alert>}
@@ -375,6 +435,24 @@ export function SettingsPage({ dashboard, onUniverseChange }: { dashboard: Dashb
     {riskConfig && <><FormControlLabel control={<Switch checked={riskConfig.automatic_paper_trading_enabled} onChange={event => setRiskConfig(old => old ? { ...old, automatic_paper_trading_enabled: event.target.checked } : old)} />} label="Automatic paper entries enabled" /><Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(2,minmax(0,1fr))', lg: 'repeat(3,minmax(0,1fr))' }, gap: 1.5 }}>
       {fields.map(([key, label]) => <TextField key={key} size="small" type="number" label={label} value={riskConfig[key] as number} inputProps={{ min: 0, step: Number.isInteger(Number(riskConfig[key])) ? 1 : 'any' }} onChange={event => changeNumber(key, event.target.value)} />)}
     </Box><Button variant="contained" sx={{ mt: 1.5 }} onClick={() => void saveConfig()}>Save risk settings</Button></>}
+    <Typography variant="h6" sx={{ mt: 3 }}>Separate intraday risk</Typography>
+    <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>Forward paper experiments use live completed candles because historical validation data is unavailable. Results remain experimental and cannot enable broker orders.</Typography>
+    {intradayRiskConfig && <>
+      <Stack direction="row" spacing={2} flexWrap="wrap">
+        <FormControlLabel control={<Switch checked={intradayRiskConfig.automatic_paper_trading_enabled} onChange={event => setIntradayRiskConfig(old => old ? { ...old, automatic_paper_trading_enabled: event.target.checked } : old)} />} label="Automatic intraday paper entries" />
+        <FormControlLabel control={<Switch checked={intradayRiskConfig.allow_unvalidated_experimental} onChange={event => setIntradayRiskConfig(old => old ? { ...old, allow_unvalidated_experimental: event.target.checked } : old)} />} label="Experimental strategies" />
+        <Chip color={intradayRiskConfig.automatic_paper_trading_enabled && intradayRiskConfig.allow_unvalidated_experimental ? 'success' : 'warning'} variant="outlined" label={intradayRiskConfig.automatic_paper_trading_enabled && intradayRiskConfig.allow_unvalidated_experimental ? 'Forward trial enabled' : 'Forward trial paused'} />
+      </Stack>
+      <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(2,minmax(0,1fr))', lg: 'repeat(3,minmax(0,1fr))' }, gap: 1.5 }}>
+        {intradayFields.map(([key, label]) => <TextField key={key} size="small" type="number" label={label}
+          value={intradayRiskConfig[key] as number} inputProps={{ min: 0, step: Number.isInteger(Number(intradayRiskConfig[key])) ? 1 : 'any' }}
+          onChange={event => changeIntradayNumber(key, event.target.value)} />)}
+        <TextField size="small" label="Mandatory square-off (IST)" value={intradayRiskConfig.square_off_time}
+          onChange={event => setIntradayRiskConfig(old => old ? { ...old, square_off_time: event.target.value } : old)} />
+      </Box>
+      <Typography variant="body2" sx={{ mt: 1 }}>Paper only · no live orders · max risk/trade {intradayRiskConfig.max_risk_per_trade_pct}% · aggregate risk {intradayRiskConfig.max_aggregate_risk_pct}% · daily loss {intradayRiskConfig.daily_loss_limit_pct}%.</Typography>
+      <Button variant="outlined" sx={{ mt: 1 }} onClick={() => void saveIntradayConfig()}>Save intraday settings</Button>
+    </>}
     <Typography variant="h6" sx={{ mt: 2 }}>Recent settings changes</Typography>
     {audit.length ? audit.slice(0, 5).map(item => <Typography key={`${item.changed_at}-${item.source}`} variant="body2" color="text.secondary">{item.changed_at} · {Object.entries(item.changes).map(([key, value]) => `${key}: ${String(value.from)} → ${String(value.to)}`).join(' · ')}</Typography>) : <Typography variant="body2" color="text.secondary">No risk setting changes recorded.</Typography>}
     <Typography variant="h6" sx={{ mt: 3 }}>Paper strategy and execution</Typography>

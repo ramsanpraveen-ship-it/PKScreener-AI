@@ -11,15 +11,17 @@ from nse_calendar import IST
 
 
 class FakeStream:
-    def __init__(self, quote, bar):
+    def __init__(self, quote, bar, previous_bar=None):
         self.quote = quote
         self.bar = bar
+        self.previous_bar = previous_bar
 
     def latest_quotes(self):
         return [self.quote]
 
-    def intraday_bars(self, interval, include_forming=True):
-        return [self.bar] if interval == 1 and self.bar else []
+    def intraday_bars(self, interval, include_forming=True, symbol=None):
+        return ([item for item in (self.previous_bar, self.bar) if item]
+                if interval == 1 else [])
 
     def latest_completed_bars(self, interval):
         return [self.bar] if interval == 1 and self.bar else []
@@ -61,6 +63,9 @@ class LiveSwingScannerTests(unittest.TestCase):
         self.bar = {"symbol": "INFY", "minute_utc": "2026-12-07T04:29:00+00:00",
                     "open": 100, "high": 102, "low": 100, "close": 101.8,
                     "tick_count": 20, "complete": True}
+        self.previous_bar = {"symbol": "INFY", "minute_utc": "2026-12-07T04:28:00+00:00",
+                             "open": 99, "high": 100, "low": 98.5, "close": 99,
+                             "tick_count": 20, "complete": True}
 
     def tearDown(self):
         self.temp.cleanup()
@@ -70,7 +75,7 @@ class LiveSwingScannerTests(unittest.TestCase):
         with patch("live_swing.load_latest_scan", return_value={"status": "FRESH", "expected_session": "2026-12-04"}), \
              patch("live_swing.is_nse_trading_day", return_value=True):
             loaded, freshness = self.scanner._load_setups(force=True)
-            result = self.scanner.evaluate(FakeStream(self.quote, self.bar), now=fixed)
+            result = self.scanner.evaluate(FakeStream(self.quote, self.bar, self.previous_bar), now=fixed)
         self.assertEqual(len(loaded), 1)
         self.assertEqual(freshness["status"], "FRESH")
         self.assertEqual(result["status"], "LIVE")
@@ -85,7 +90,7 @@ class LiveSwingScannerTests(unittest.TestCase):
         bar = dict(self.bar, open=98.0, high=100.0, low=98.0, close=99.0)
         with patch("live_swing.load_latest_scan", return_value={"status": "FRESH", "expected_session": "2026-12-04"}), \
              patch("live_swing.is_nse_trading_day", return_value=True):
-            result = self.scanner.evaluate(FakeStream(quote, bar), now=fixed)
+            result = self.scanner.evaluate(FakeStream(quote, bar, self.previous_bar), now=fixed)
 
         self.assertEqual(result["setups"][0]["live_status"], "WAITING_FOR_BREAKOUT")
         self.assertEqual(result["setups"][0]["price_state"], "LIVE")
@@ -96,9 +101,29 @@ class LiveSwingScannerTests(unittest.TestCase):
         quote = dict(self.quote, fresh=False, age_seconds=60)
         with patch("live_swing.load_latest_scan", return_value={"status": "FRESH", "expected_session": "2026-12-04"}), \
              patch("live_swing.is_nse_trading_day", return_value=True):
-            result = self.scanner.evaluate(FakeStream(quote, forming), now=fixed)
+            result = self.scanner.evaluate(FakeStream(quote, forming, self.previous_bar), now=fixed)
         self.assertEqual(result["setups"][0]["live_status"], "LIVE_DATA_UNAVAILABLE")
         self.assertIsNone(result["setups"][0]["live_price"])
+
+    def test_a_later_candle_above_the_trigger_does_not_reuse_an_old_breakout(self):
+        fixed = datetime(2026, 12, 7, 10, 0, tzinfo=IST)
+        already_above = dict(self.previous_bar, close=100.5)
+        with patch("live_swing.load_latest_scan", return_value={"status": "FRESH", "expected_session": "2026-12-04"}), \
+             patch("live_swing.is_nse_trading_day", return_value=True):
+            result = self.scanner.evaluate(FakeStream(self.quote, self.bar, already_above), now=fixed)
+
+        self.assertEqual(result["setups"][0]["live_status"], "ENTRY_NO_LONGER_VALID")
+        self.assertFalse(result["setups"][0]["completed_1m_crossed_trigger"])
+
+    def test_breakout_confirmation_expires_after_the_immediate_next_minute(self):
+        quote = dict(self.quote, exchange_timestamp="2026-12-07T04:31:01+00:00")
+        fixed = datetime(2026, 12, 7, 10, 1, 1, tzinfo=IST)
+        with patch("live_swing.load_latest_scan", return_value={"status": "FRESH", "expected_session": "2026-12-04"}), \
+             patch("live_swing.is_nse_trading_day", return_value=True):
+            result = self.scanner.evaluate(FakeStream(quote, self.bar, self.previous_bar), now=fixed)
+
+        self.assertEqual(result["setups"][0]["live_status"], "ENTRY_NO_LONGER_VALID")
+        self.assertFalse(result["setups"][0]["completed_1m_fresh_for_entry"])
 
 
 if __name__ == "__main__":

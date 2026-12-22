@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from collections import OrderedDict
 import json
 import math
 from pathlib import Path
@@ -14,6 +15,8 @@ from kite_market_data import KiteMarketDataError, get_websocket_credentials
 
 MAX_SUBSCRIPTIONS = 3000
 STALE_AFTER_SECONDS = 30
+MAX_INTRADAY_HISTORY_SYMBOLS = 200
+MAX_INTRADAY_HISTORY_BARS_PER_SYMBOL = 500
 BAR_INTERVALS_MINUTES = (1, 5, 15)
 NSE_TIMEZONE = ZoneInfo("Asia/Kolkata")
 
@@ -39,6 +42,7 @@ class KiteLiveStreamService:
         self._minute_bars: dict[int, dict] = {}
         self._bars: dict[tuple[int, int], dict] = {}
         self._completed_bars: dict[int, list[dict]] = {minutes: [] for minutes in BAR_INTERVALS_MINUTES}
+        self._completed_bars_by_symbol: OrderedDict[tuple[int, str], list[dict]] = OrderedDict()
         self._latest_completed_bars: dict[int, dict[str, dict]] = {minutes: {} for minutes in BAR_INTERVALS_MINUTES}
         self._last_cumulative_volume: dict[int, int] = {}
         self._last_tick_signature: dict[int, tuple] = {}
@@ -110,6 +114,7 @@ class KiteLiveStreamService:
             self._minute_bars.clear()
             self._bars.clear()
             self._completed_bars = {minutes: [] for minutes in BAR_INTERVALS_MINUTES}
+            self._completed_bars_by_symbol.clear()
             self._latest_completed_bars = {minutes: {} for minutes in BAR_INTERVALS_MINUTES}
             self._last_cumulative_volume.clear()
             self._last_tick_signature.clear()
@@ -219,6 +224,17 @@ class KiteLiveStreamService:
                             continue
                     if clean_ohlc:
                         observed["ohlc"] = clean_ohlc
+                depth = tick.get("depth")
+                if isinstance(depth, dict):
+                    for source_key, target_key in (("buy", "best_bid"), ("sell", "best_ask")):
+                        levels = depth.get(source_key)
+                        if isinstance(levels, list) and levels and isinstance(levels[0], dict):
+                            try:
+                                level_price = float(levels[0].get("price"))
+                                if math.isfinite(level_price) and level_price > 0:
+                                    observed[target_key] = level_price
+                            except (TypeError, ValueError):
+                                continue
                 cumulative_volume = observed.get("volume")
                 if cumulative_volume is not None:
                     previous_volume = self._last_cumulative_volume.get(token)
@@ -266,6 +282,7 @@ class KiteLiveStreamService:
                     "symbol": tick["symbol"], "instrument_token": token,
                     "interval_minutes": interval, "minute_utc": start.isoformat(),
                     "open": price, "high": price, "low": price, "close": price,
+                    "average_price": tick.get("average_price"),
                     "volume": 0, "volume_known": tick.get("volume_delta") is not None,
                     "tick_count": 1, "first_tick_utc": stamp.isoformat(),
                     "last_tick_utc": stamp.isoformat(),
@@ -277,6 +294,8 @@ class KiteLiveStreamService:
                 current["high"] = max(current["high"], price)
                 current["low"] = min(current["low"], price)
                 current["close"] = price
+                if tick.get("average_price") is not None:
+                    current["average_price"] = tick["average_price"]
                 current["tick_count"] += 1
                 current["last_tick_utc"] = stamp.isoformat()
                 current["volume_known"] = current["volume_known"] and tick.get("volume_delta") is not None
@@ -291,6 +310,14 @@ class KiteLiveStreamService:
         row = dict(current, complete=bool(complete))
         self._completed_bars[interval].append(row)
         self._completed_bars[interval] = self._completed_bars[interval][-500:]
+        history_key = (interval, str(row["symbol"]).upper())
+        symbol_rows = self._completed_bars_by_symbol.setdefault(history_key, [])
+        symbol_rows.append(row)
+        self._completed_bars_by_symbol.move_to_end(history_key)
+        if len(symbol_rows) > MAX_INTRADAY_HISTORY_BARS_PER_SYMBOL:
+            del symbol_rows[:-MAX_INTRADAY_HISTORY_BARS_PER_SYMBOL]
+        while len(self._completed_bars_by_symbol) > MAX_INTRADAY_HISTORY_SYMBOLS * len(BAR_INTERVALS_MINUTES):
+            self._completed_bars_by_symbol.popitem(last=False)
         if complete:
             self._latest_completed_bars[interval][row["symbol"]] = row
         if persist:
@@ -361,11 +388,17 @@ class KiteLiveStreamService:
         with self._lock:
             return [dict(row) for row in sorted(self._minute_bars.values(), key=lambda item: item["symbol"])]
 
-    def intraday_bars(self, interval_minutes: int, include_forming: bool = True):
+    def intraday_bars(self, interval_minutes: int, include_forming: bool = True,
+                      symbol: str | None = None):
         if interval_minutes not in BAR_INTERVALS_MINUTES:
             raise ValueError("Intraday interval must be 1, 5, or 15 minutes")
         with self._lock:
-            rows = [dict(row) for row in self._completed_bars[interval_minutes]]
+            if symbol is None:
+                source_rows = self._completed_bars[interval_minutes]
+            else:
+                source_rows = self._completed_bars_by_symbol.get(
+                    (interval_minutes, str(symbol).strip().upper()), [])
+            rows = [dict(row) for row in source_rows]
             if include_forming:
                 rows.extend(dict(row) for (interval, _token), row in self._bars.items() if interval == interval_minutes)
             return sorted(rows, key=lambda row: (row["minute_utc"], row["symbol"]))

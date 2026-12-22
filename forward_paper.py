@@ -81,6 +81,7 @@ def _connect(path=DB_PATH):
         risk_tier TEXT, risk_budget REAL, planned_risk REAL, actual_risk REAL,
         risk_config_json TEXT, risk_config_sha256 TEXT, feature_snapshot_json TEXT,
         sector TEXT, industry TEXT, correlation_group TEXT, correlation_method TEXT,
+        trading_mode TEXT NOT NULL DEFAULT 'swing',
         setup_quality_score REAL, market_regime TEXT,
         UNIQUE(symbol, signal_date)
     )""")
@@ -96,6 +97,7 @@ def _connect(path=DB_PATH):
         "entry_fill_status": "TEXT",
         "unfilled_quantity": "INTEGER",
         "planned_average_volume": "REAL",
+        "trading_mode": "TEXT NOT NULL DEFAULT 'swing'",
     }
     for column, data_type in migrations.items():
         if column not in existing_columns:
@@ -304,8 +306,8 @@ def _csv_bool(row, key):
 
 
 def _adaptive_account_and_positions(db, config):
-    closed = db.execute("SELECT COALESCE(SUM(net_pnl),0) FROM forward_trades WHERE status='CLOSED'").fetchone()[0]
-    open_rows = db.execute("SELECT * FROM forward_trades WHERE status='OPEN'").fetchall()
+    closed = db.execute("SELECT COALESCE(SUM(net_pnl),0) FROM forward_trades WHERE trading_mode='swing' AND status='CLOSED'").fetchone()[0]
+    open_rows = db.execute("SELECT * FROM forward_trades WHERE trading_mode='swing' AND status='OPEN'").fetchall()
     unrealized = sum(float(item["unrealized_pnl"] or 0) for item in open_rows)
     equity = max(0.01, float(config.starting_capital) + float(closed or 0) + unrealized)
     positions = []
@@ -329,10 +331,10 @@ def _adaptive_account_and_positions(db, config):
 
 def _paper_equity(db, config):
     realized = float(db.execute(
-        "SELECT COALESCE(SUM(net_pnl),0) FROM forward_trades WHERE status='CLOSED'"
+        "SELECT COALESCE(SUM(net_pnl),0) FROM forward_trades WHERE trading_mode='swing' AND status='CLOSED'"
     ).fetchone()[0] or 0)
     unrealized = float(db.execute(
-        "SELECT COALESCE(SUM(unrealized_pnl),0) FROM forward_trades WHERE status='OPEN'"
+        "SELECT COALESCE(SUM(unrealized_pnl),0) FROM forward_trades WHERE trading_mode='swing' AND status='OPEN'"
     ).fetchone()[0] or 0)
     return float(config.starting_capital) + realized + unrealized
 
@@ -349,11 +351,11 @@ def _paper_entry_gate(db, session_date, config):
         daily_change = equity - float(prior[0])
     else:
         daily_realized = float(db.execute(
-            "SELECT COALESCE(SUM(net_pnl),0) FROM forward_trades WHERE status='CLOSED' AND exit_date=?",
+            "SELECT COALESCE(SUM(net_pnl),0) FROM forward_trades WHERE trading_mode='swing' AND status='CLOSED' AND exit_date=?",
             (session,),
         ).fetchone()[0] or 0)
         daily_change = daily_realized + float(db.execute(
-            "SELECT COALESCE(SUM(unrealized_pnl),0) FROM forward_trades WHERE status='OPEN'"
+            "SELECT COALESCE(SUM(unrealized_pnl),0) FROM forward_trades WHERE trading_mode='swing' AND status='OPEN'"
         ).fetchone()[0] or 0)
 
     starting = float(config.starting_capital)
@@ -361,7 +363,7 @@ def _paper_entry_gate(db, session_date, config):
         "SELECT equity FROM paper_equity_snapshots WHERE session_date < ?", (session,)
     ).fetchall()]
     closed_rows = db.execute(
-        "SELECT exit_date, net_pnl FROM forward_trades WHERE status='CLOSED' AND exit_date < ? ORDER BY exit_date,id",
+        "SELECT exit_date, net_pnl FROM forward_trades WHERE trading_mode='swing' AND status='CLOSED' AND exit_date < ? ORDER BY exit_date,id",
         (session,),
     ).fetchall()
     running = peak = starting
@@ -371,7 +373,7 @@ def _paper_entry_gate(db, session_date, config):
     peak = max([peak, *snapshots])
     drawdown_pct = max(0.0, (peak - equity) / peak * 100) if peak > 0 else 0.0
     entries = int(db.execute(
-        "SELECT COUNT(*) FROM forward_trades WHERE entry_date=?", (session,)
+        "SELECT COUNT(*) FROM forward_trades WHERE trading_mode='swing' AND entry_date=?", (session,)
     ).fetchone()[0])
 
     if drawdown_pct >= float(config.max_drawdown_limit_pct):
@@ -554,7 +556,7 @@ def process_live_quote_observation(observation, db_path=DB_PATH, now_utc=None):
         except (OSError, TypeError, ValueError, json.JSONDecodeError):
             pass
         if entry_monitor_enabled:
-            queued = db.execute("SELECT * FROM forward_trades WHERE symbol=? AND status='QUEUED'", (symbol,)).fetchall()
+            queued = db.execute("SELECT * FROM forward_trades WHERE trading_mode='swing' AND symbol=? AND status='QUEUED'", (symbol,)).fetchall()
             for trade in queued:
                 try:
                     is_entry_session = _next_nse_session(pd.Timestamp(trade["signal_date"]).date()) == local.date()
@@ -592,7 +594,7 @@ def process_live_quote_observation(observation, db_path=DB_PATH, now_utc=None):
                         BacktestConfig(slippage_bps_per_side=config.slippage_bps_per_side))
                     if not reason and (economics is None or economics["reward_risk"] < config.minimum_net_reward_risk):
                         reason = "LIVE_FILL_NET_REWARD_RISK_BELOW_MINIMUM"
-                    open_rows = db.execute("SELECT * FROM forward_trades WHERE status='OPEN'").fetchall()
+                    open_rows = db.execute("SELECT * FROM forward_trades WHERE trading_mode='swing' AND status='OPEN'").fetchall()
                     deployed = sum(float(item["entry_price"]) * int(item["quantity"]) for item in open_rows)
                     aggregate_risk = sum(float(item["actual_risk"] or max(0.0,
                         (float(item["entry_price"]) - float(item["stop_loss"])) * int(item["quantity"]))) for item in open_rows)
@@ -642,7 +644,7 @@ def process_live_quote_observation(observation, db_path=DB_PATH, now_utc=None):
                             (round(fill, 4), quantity, trade["id"]))
                         opened.append({"trade_id": trade["id"], "symbol": symbol, "fill_price": round(fill, 4),
                                        "quantity": quantity, "entry_timestamp": stamp.isoformat()})
-        trades = db.execute("SELECT * FROM forward_trades WHERE symbol=? AND status='OPEN'", (symbol,)).fetchall()
+        trades = db.execute("SELECT * FROM forward_trades WHERE trading_mode='swing' AND symbol=? AND status='OPEN'", (symbol,)).fetchall()
         for trade in trades:
             trade_config = _trade_risk_config(dict(trade))
             mark = _forward_trade_pnl(trade["entry_price"], trade["quantity"], trade["fees"],
@@ -720,7 +722,7 @@ def process_live_setup_entry(observation, candidate, db_path=DB_PATH, now_utc=No
     db = _connect(db_path)
     try:
         db.execute("BEGIN IMMEDIATE")
-        if db.execute("SELECT 1 FROM forward_trades WHERE symbol=? AND signal_date=?",
+        if db.execute("SELECT 1 FROM forward_trades WHERE trading_mode='swing' AND symbol=? AND signal_date=?",
                       (symbol, str(signal_day))).fetchone():
             db.rollback()
             return {"status": "DUPLICATE_SIGNAL", "orders_placed": False}
@@ -795,7 +797,7 @@ def process_live_setup_entry(observation, candidate, db_path=DB_PATH, now_utc=No
             live_volume = None
         volume_cap = max(0, int(average_volume * paper_config.maximum_volume_participation_pct / 100))
         quantity = min(quantity, volume_cap)
-        open_rows = db.execute("SELECT * FROM forward_trades WHERE status='OPEN'").fetchall()
+        open_rows = db.execute("SELECT * FROM forward_trades WHERE trading_mode='swing' AND status='OPEN'").fetchall()
         deployed = sum(float(item["entry_price"]) * int(item["quantity"]) for item in open_rows)
         if (quantity < 1 or len(open_rows) >= paper_config.max_positions
                 or deployed + fill * quantity > min(paper_config.max_deployment, paper_config.starting_capital) + 1e-9):
@@ -868,7 +870,7 @@ def _credit_ex_date_dividends(db, ex_date):
     credits = 0
     amount_total = 0.0
     for action in actions:
-        positions = db.execute("""SELECT * FROM forward_trades WHERE symbol=? AND status='OPEN'
+        positions = db.execute("""SELECT * FROM forward_trades WHERE trading_mode='swing' AND symbol=? AND status='OPEN'
             AND entry_date < ?""", (action["symbol"], str(ex_date))).fetchall()
         for position in positions:
             quantity = int(position["quantity"])
@@ -916,7 +918,7 @@ def process_fresh_scan(results_file, expected_session, metadata_file=None, db_pa
         # Advance existing open positions using the exact completed daily candle.
         closed = opened = 0
         dividend_credit_count, dividend_credit_amount = _credit_ex_date_dividends(db, expected)
-        open_trades = db.execute("SELECT * FROM forward_trades WHERE status='OPEN'").fetchall()
+        open_trades = db.execute("SELECT * FROM forward_trades WHERE trading_mode='swing' AND status='OPEN'").fetchall()
         for trade in open_trades:
             position_config = _trade_risk_config(trade, paper_risk_config)
             bar = _session_bar(trade["symbol"], expected)
@@ -951,9 +953,9 @@ def process_fresh_scan(results_file, expected_session, metadata_file=None, db_pa
                 closed += 1
 
         # Execute prior-session confirmed signals at today's open. Rank high RS first.
-        queued = (db.execute("SELECT * FROM forward_trades WHERE status='QUEUED' AND signal_date<? ORDER BY signal_rank DESC, symbol", (expected,)).fetchall()
+        queued = (db.execute("SELECT * FROM forward_trades WHERE trading_mode='swing' AND status='QUEUED' AND signal_date<? ORDER BY signal_rank DESC, symbol", (expected,)).fetchall()
                   if paper_risk_config.automatic_paper_trading_enabled else [])
-        active = db.execute("SELECT * FROM forward_trades WHERE status='OPEN'").fetchall()
+        active = db.execute("SELECT * FROM forward_trades WHERE trading_mode='swing' AND status='OPEN'").fetchall()
         deployed = sum(float(t["entry_price"]) * int(t["quantity"]) for t in active)
         aggregate_risk = sum(float(t["actual_risk"] or max(0.0, (float(t["entry_price"]) - float(t["stop_loss"])) * int(t["quantity"]))) for t in active)
         circuit_breaker = None
@@ -1225,7 +1227,9 @@ def process_fresh_scan(results_file, expected_session, metadata_file=None, db_pa
         db.close()
 
 
-def get_forward_book(db_path=DB_PATH):
+def get_forward_book(db_path=DB_PATH, trading_mode="all"):
+    if trading_mode not in {"all", "swing", "intraday"}:
+        raise ValueError("trading_mode must be all, swing, or intraday")
     db = _connect(db_path)
     try:
         trades = [dict(r) for r in db.execute("SELECT * FROM forward_trades ORDER BY signal_date DESC, id DESC")]
@@ -1242,6 +1246,12 @@ def get_forward_book(db_path=DB_PATH):
         ).fetchall()]
     finally:
         db.close()
+    if trading_mode != "all":
+        trades = [trade for trade in trades if trade.get("trading_mode", "swing") == trading_mode]
+        if trading_mode == "intraday":
+            # Daily swing sessions, breaker snapshots and dividend credits are not intraday sessions.
+            sessions = []
+            entry_trigger_observations = []
     closed = [t for t in trades if t["status"] == "CLOSED"]
     wins = [float(t["net_pnl"]) for t in closed if float(t["net_pnl"] or 0) > 0]
     losses = [float(t["net_pnl"]) for t in closed if float(t["net_pnl"] or 0) < 0]

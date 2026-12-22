@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { Alert, AppBar, Box, Button, Card, CardContent, Chip, CircularProgress, Container, IconButton, Stack, Tabs, Tab, TextField, Toolbar, Typography } from '@mui/material';
+import { Alert, AppBar, Box, Button, Card, CardContent, Chip, CircularProgress, Container, IconButton, Stack, Tabs, Tab, TextField, ToggleButton, ToggleButtonGroup, Toolbar, Typography } from '@mui/material';
 import RefreshIcon from '@mui/icons-material/Refresh';
 import ShowChartIcon from '@mui/icons-material/ShowChart';
 import { api, clearApiToken, setApiToken, type Dashboard } from './api';
 import ForwardTrading from './ForwardTrading';
 import LiveSwingScanner from './LiveSwingScanner';
+import IntradayScanner from './IntradayScanner';
 import { PnlCalendar, TradeHistory, StrategyAnalytics, SettingsPage } from './ProductPages';
 
 const money = (value: number | string | null | undefined) => {
@@ -19,6 +20,7 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [page, setPage] = useState(0);
+  const [scannerMode, setScannerMode] = useState<'swing' | 'intraday'>('swing');
 
   const refresh = useCallback(async () => {
     try { setData(await api.dashboard()); setError(''); }
@@ -61,16 +63,25 @@ export default function App() {
           </Tabs>
           {page === 0 && <Stack spacing={2}>
             <Stack direction={{ xs: 'column', md: 'row' }} justifyContent="space-between" alignItems={{ md: 'center' }} spacing={1}>
-              <Box><Typography variant="h4" fontWeight={800}>Scanner</Typography><Typography color="text.secondary">Up to 10 qualified {universeLabel} setups · daily swing signals</Typography></Box>
-              <Chip color={fresh ? 'success' : 'warning'} label={fresh ? `FRESH · ${freshness?.expected_session}` : `DATA GATE · ${freshness?.status ?? 'UNKNOWN'}`} />
+              <Box><Typography variant="h4" fontWeight={800}>Scanner</Typography><Typography color="text.secondary">Separate swing and intraday signal engines · maximum 10 qualified stocks</Typography></Box>
+              <ToggleButtonGroup size="small" exclusive value={scannerMode} onChange={(_, value: 'swing' | 'intraday' | null) => value && setScannerMode(value)} aria-label="Scanner trading mode">
+                <ToggleButton value="swing">Swing</ToggleButton><ToggleButton value="intraday">Intraday</ToggleButton>
+              </ToggleButtonGroup>
             </Stack>
-            {!fresh && <Alert severity="warning">{freshness?.message ?? 'No validated scan is available.'} Candidate rows stay hidden until every {universeLabel} stock and the benchmark match the expected NSE session.{freshness?.latest_data_date && <> Latest: {freshness.latest_data_date}; expected: {freshness.expected_session}.</>}</Alert>}
-            <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}>
-              <Chip variant="outlined" label={`Universe: ${universeLabel} EQ`} /><Chip variant="outlined" label={`Max positions: ${data.risk_config.max_open_positions}`} /><Chip variant="outlined" label={`Max position: ${money(data.risk_config.max_position_value)}`} />
-              <Chip variant="outlined" color="warning" label="Validated strategy versions: 0" />
-            </Stack>
-            <ForwardTrading fresh={fresh} expectedSession={freshness?.expected_session ?? null} candidates={freshness?.candidates ?? []} universeLabel={universeLabel} />
-            <LiveSwingScanner />
+            {scannerMode === 'swing' ? <>
+              {!fresh && <Alert severity="warning">{freshness?.message ?? 'No validated scan is available.'} Candidate rows stay hidden until every {universeLabel} stock and the benchmark match the expected NSE session.{freshness?.latest_data_date && <> Latest: {freshness.latest_data_date}; expected: {freshness.expected_session}.</>}</Alert>}
+              <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}>
+                <Chip variant="outlined" label={`Universe: ${universeLabel} EQ`} /><Chip variant="outlined" label={`Max positions: ${data.risk_config.max_open_positions}`} /><Chip variant="outlined" label={`Max position: ${money(data.risk_config.max_position_value)}`} />
+                <Chip variant="outlined" color="warning" label="Validated strategy versions: 0" />
+              </Stack>
+              <ForwardTrading fresh={fresh} expectedSession={freshness?.expected_session ?? null} candidates={freshness?.candidates ?? []} universeLabel={universeLabel} />
+            </> : null}
+            <Box sx={{ display: scannerMode === 'swing' ? 'block' : 'none' }}>
+              <LiveSwingScanner active={scannerMode === 'swing'} />
+            </Box>
+            <Box sx={{ display: scannerMode === 'intraday' ? 'block' : 'none' }}>
+              <IntradayScanner active={scannerMode === 'intraday'} />
+            </Box>
           </Stack>}
           {page === 1 && <PnlCalendar />}
           {page === 2 && <TradeHistory />}

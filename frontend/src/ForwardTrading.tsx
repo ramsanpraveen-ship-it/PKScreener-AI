@@ -11,7 +11,7 @@ const snapshot = (candidate: Candidate): Record<string, any> => {
 
 export default function ForwardTrading({ fresh, expectedSession, candidates, universeLabel = 'Nifty 100' }: { fresh: boolean; expectedSession: string | null; candidates: Candidate[]; universeLabel?: string }) {
   const [book, setBook] = useState<ForwardBook|null>(null); const [tab,setTab]=useState(0); const [message,setMessage]=useState(''); const [expanded,setExpanded]=useState<string|null>(null);
-  const reload=useCallback(async()=>{try{setBook(await api.forwardPaper());}catch(e){setMessage(e instanceof Error?e.message:'Paper journal unavailable.');}},[]);
+  const reload=useCallback(async()=>{try{setBook(await api.forwardPaper('swing'));}catch(e){setMessage(e instanceof Error?e.message:'Paper journal unavailable.');}},[]);
   useEffect(()=>{void reload(); const timer=window.setInterval(()=>void reload(),30000); return()=>window.clearInterval(timer);},[reload]);
   const sessionFresh = fresh && !!book && book.latest_session === expectedSession;
   const rows=fresh ? candidates.slice(0,10) : [];

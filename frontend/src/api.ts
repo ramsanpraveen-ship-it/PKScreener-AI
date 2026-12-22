@@ -72,6 +72,7 @@ export type PaperTrade = {
 
 export type ForwardTrade = {
   id: number | string; symbol: string; signal_date: string; signal_rank: number; confidence_pct: number;
+  trading_mode?: 'swing' | 'intraday' | null;
   strategy_version?: string | null; market_regime?: string | null;
   reference_close: number; stop_loss: number; target_price: number | null; status: string;
   quantity: number; entry_date: string | null; entry_price: number | null;
@@ -247,6 +248,59 @@ export type LivePaperMonitor = {
   quote_state: string; automatic_paper_exits: true; quote_crossings_are_simulated_fills: true; live_orders_enabled: false;
 };
 
+export type IntradayResearch = {
+  status: string; accepted: string[]; maximum_accepted: number;
+  coverage: { file_count: number; bar_count: number; aggregation_windows_closed: number; symbol_count: number; session_count: number;
+    coverage_start: string | null; coverage_end: string | null; intervals_minutes: number[];
+    coverage_labels: string[]; eligible_for_backtest: boolean; limitation: string };
+  leaderboard: { strategy_id: string; strategy_name: string; status: string; validation_status: string;
+    reason: string; total_trades: number | null; win_rate_pct: number | null; net_profit: number | null;
+    profit_factor: number | null; average_win: number | null; average_loss: number | null;
+    expectancy: number | null; maximum_drawdown: number | null; out_of_sample: unknown;
+    stocks_tested: number | null }[];
+};
+export type IntradayScannerSnapshot = {
+  status: string; message: string; universe: string; universe_count: number;
+  stream_state: string; stream_connected: boolean; fresh_live_quote_count: number;
+  subscribed_universe_quote_count: number; accepted_strategies: string[];
+  market_filters?: { status: string; allow_entry: boolean; missing_inputs: string[];
+    nifty50_change_pct: number | null; nifty50_intraday_range_pct: number | null;
+    nifty100_advancing_pct: number | null; nifty100_compared_count: number;
+    median_stock_change_pct: number | null; median_opening_gap_pct: number | null };
+  market_benchmark_quote_available?: boolean;
+  live_analysis?: { symbol: string; live_price: number; change_pct: number;
+    relative_strength_pct: number | null; vwap_position: string; vwap_distance_pct: number | null;
+    opening_gap_pct: number | null; day_range_position_pct: number | null; volume_so_far: number;
+    traded_value_so_far: number | null; spread_pct: number | null; analysis: string;
+    quote_time: string; coverage: string; paper_entry_eligible: false }[];
+  paper_trial?: { enabled: boolean; automatic_entries_enabled: boolean;
+    experimental_strategies_enabled: boolean; live_orders_enabled: false;
+    summary: { open_trades: number; closed_trades: number; win_rate_percent: number | null;
+      profit_factor: number | string | null; net_realized_pnl: number; unrealized_pnl: number };
+    strategy_performance: { strategy_id: string; strategy_name: string; trade_count: number;
+      closed_count: number; win_rate_pct: number | null; net_pnl: number;
+      profit_factor: number | string | null; forward_only: true; historically_validated: false }[];
+    strategy_readiness?: { strategy_id: string; strategy_name: string; ready_symbols: number;
+      universe_symbols: number; readiness_note: string }[];
+    trades: { id: number; symbol: string; signal_date: string; entry_date: string | null;
+      entry_price: number | null; ltp: number | null; quantity: number; stop_loss: number | null; target_price: number | null;
+      status: string; strategy_version: string | null;
+      exit_price: number | null; net_pnl: number | null; exit_reason: string | null }[] };
+  candidates: { symbol: string; live_price?: number; strategy_name?: string; entry_price?: number;
+    stop_loss?: number; target_price?: number; reward_risk?: number; state?: string }[];
+  qualified_count: number; maximum_results: number;
+  last_updated: string; live_orders_enabled: false;
+};
+export type IntradayRiskConfig = {
+  starting_capital: number; max_deployment: number; max_positions: number;
+  max_position_value: number; minimum_average_daily_traded_value: number; maximum_spread_pct: number;
+  reduced_risk_pct: number; standard_risk_pct: number;
+  exceptional_risk_pct: number; max_risk_per_trade_pct: number; max_aggregate_risk_pct: number;
+  daily_loss_limit_pct: number; max_entries_per_day: number; minimum_net_reward_risk: number;
+  automatic_paper_trading_enabled: boolean; allow_unvalidated_experimental: boolean;
+  paper_trading_only: true; live_orders_enabled: false; square_off_time: string;
+};
+
 export type KiteHistoryRequest = { symbol: string; interval: string; start_date: string; end_date: string };
 export type KiteHistoryResult = {
   status: string;
@@ -321,6 +375,12 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   dashboard: () => request<Dashboard>('/api/dashboard'),
+  intradayResearch: () => request<IntradayResearch>('/api/intraday/research'),
+  intradayScanner: () => request<IntradayScannerSnapshot>('/api/intraday/scanner'),
+  intradayRiskConfig: () => request<IntradayRiskConfig>('/api/intraday/risk-config'),
+  updateIntradayRiskConfig: (config: Partial<IntradayRiskConfig>) => request<IntradayRiskConfig>('/api/intraday/risk-config', {
+    method: 'PUT', body: JSON.stringify(config),
+  }),
   swingUniverse: () => request<{universe_id: string; label: string; constituent_count: number; verified: boolean;
     retrieved_at_utc: string | null; source_type?: string | null; membership_effective_date?: string | null; available_universes: {universe_id: string; label: string; constituent_count: number}[]}>('/api/swing-universe'),
   setSwingUniverse: (universe_id: string) => request<{universe_id: string; label: string; constituent_count: number;
@@ -343,7 +403,7 @@ export const api = {
     }),
   }),
   paperTrades: () => request<PaperTradeBook>('/api/paper-trades'),
-  forwardPaper: () => request<ForwardBook>('/api/forward-paper'),
+  forwardPaper: (tradingMode: 'all' | 'swing' | 'intraday' = 'all') => request<ForwardBook>(`/api/forward-paper?trading_mode=${tradingMode}`),
   tradeLedger: () => request<{records: ForwardTrade[]; record_count: number; legacy_records_net_pnl_included: false;
     legacy_records_refreshed: boolean; live_orders_placed: false; forward_book: ForwardBook}>('/api/trade-ledger'),
   historicalBacktest: () => request<HistoricalReplay>('/api/backtest'),

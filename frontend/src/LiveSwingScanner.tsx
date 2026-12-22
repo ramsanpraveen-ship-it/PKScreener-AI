@@ -22,7 +22,7 @@ const stateLabel: Record<string, string> = {
   MARKET_CLOSED: 'Market closed',
 };
 
-export default function LiveSwingScanner() {
+export default function LiveSwingScanner({ active = true }: { active?: boolean }) {
   const [data, setData] = useState<LiveSwingScan | null>(null);
   const [error, setError] = useState('');
   const [scanActionError, setScanActionError] = useState('');
@@ -36,10 +36,11 @@ export default function LiveSwingScanner() {
     catch (reason) { setScanActionError(reason instanceof Error ? reason.message : 'Could not start the Kite historical scan.'); }
   };
   useEffect(() => {
+    if (!active) return;
     void refresh();
     const timer = window.setInterval(() => void refresh(), 5_000);
     return () => window.clearInterval(timer);
-  }, [refresh]);
+  }, [active, refresh]);
 
   const stream = data?.stream;
   const healthy = stream?.state === 'LIVE' && (stream?.stale_instruments ?? 0) === 0;
@@ -77,7 +78,7 @@ export default function LiveSwingScanner() {
       {data?.kite_auth && !data.kite_auth.authenticated && <Alert severity="warning" sx={{ mb: 1 }}>Kite's daily access token is missing or expired. Reconnect Kite in Settings; no live analysis or entries can run without an authenticated feed.</Alert>}
       <Box sx={{ overflowX: 'auto' }}>
         <Table size="small" stickyHeader>
-          <TableHead><TableRow>{['Symbol / setup','Live price','Change','Pivot / trigger','Stop','Target','Net R:R','Live volume / 20d avg','Status','Last update'].map(label => <TableCell key={label}>{label}</TableCell>)}</TableRow></TableHead>
+          <TableHead><TableRow>{['Symbol / setup','Live price','Change','Pivot / trigger','Stop','Target','Net R:R','Volume vs expected by now','Status','Last update'].map(label => <TableCell key={label}>{label}</TableCell>)}</TableRow></TableHead>
           <TableBody>
             {(data?.setups ?? []).map(row => <TableRow key={row.symbol} hover>
               <TableCell>{row.symbol}<Typography variant="caption" display="block" color="text.secondary">{row.pattern ?? row.candidate_status}</Typography></TableCell>
@@ -86,7 +87,7 @@ export default function LiveSwingScanner() {
               <TableCell>{money(row.pivot_price)}<Typography variant="caption" display="block" color="text.secondary">Trigger {money(row.breakout_level)} · Ext {row.price_extension_pct == null ? '—' : `${number(row.price_extension_pct)}%`}</Typography></TableCell>
               <TableCell>{money(row.stop_loss)}</TableCell><TableCell>{money(row.target_price)}</TableCell>
               <TableCell>{number(row.expected_net_reward_risk)}R</TableCell>
-              <TableCell>{volume(row.live_volume)}<Typography variant="caption" display="block" color="text.secondary">{row.live_volume_ratio_vs_20d_daily_avg == null ? 'ref unavailable' : `${number(row.live_volume_ratio_vs_20d_daily_avg)}× daily avg`}</Typography></TableCell>
+              <TableCell>{volume(row.live_volume)}<Typography variant="caption" display="block" color="text.secondary">{row.live_volume_ratio_vs_expected_by_now == null ? 'volume reference unavailable' : `${number(row.live_volume_ratio_vs_expected_by_now)}× expected by now`}</Typography></TableCell>
               <TableCell>
                 <Chip size="small" variant="outlined" color={row.live_status === 'BREAKOUT_CONFIRMED' ? 'success' : row.live_status === 'LIVE_DATA_UNAVAILABLE' || row.live_status === 'ENTRY_NO_LONGER_VALID' ? 'warning' : 'default'} label={stateLabel[row.live_status] ?? row.live_status} />
                 {row.live_status === 'WAITING_FOR_CANDLE_CONFIRMATION' && <Typography variant="caption" display="block" color="text.secondary">
@@ -102,7 +103,7 @@ export default function LiveSwingScanner() {
         </Table>
       </Box>
       <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1 }}>
-        Volume ratio compares current session volume with the full-session 20-day average, so it is a conservative lower bound during the day. A signal requires a completed 1-minute candle closing at/above the pivot with at least 70% close strength and the existing 1.5× volume threshold. Forming candles are never used for confirmation. Paper only; broker orders disabled.
+        Volume confirmation compares cumulative live volume with a linear estimate of expected volume by this time, based on the 20-day daily average. This is a proxy because historical same-time volume curves are unavailable. A signal requires the first completed 1-minute candle to cross and close above the trigger with at least 70% close strength, plus 1.5× the estimated expected volume before the one-minute confirmation window expires. Later candles cannot reuse an old breakout. Forming candles are never used. Paper only; broker orders disabled.
       </Typography>
     </CardContent>
   </Card>;

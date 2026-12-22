@@ -28,6 +28,7 @@ from swing_universe import (
     load_swing_universe, refresh_swing_universe, set_active_swing_universe_id,
     swing_universe_status,
 )
+from nifty100_universe import get_verified_nifty100_manifest, load_nifty100_universe
 from .schemas import (
     KiteHistoricalRequest, KiteStreamRequest, ManualCloseRequest, ManualPositionRequest,
     PaperTradeCloseRequest, PaperTradeRequest, TelegramAlertRequest,
@@ -49,6 +50,15 @@ from kite_data_provider import (
 )
 from kite_live_stream import kite_live_stream
 from live_swing import LiveSwingScanner
+from intraday_engine import (
+    STRATEGIES as INTRADAY_STRATEGIES, IntradayRiskConfig,
+    audit_local_intraday_observations, process_intraday_live_quote_observation,
+    build_live_stock_analysis, evaluate_live_forward_signals, summarize_live_market_context,
+    enter_intraday_paper_trade, target_price_for_minimum_net_reward_risk,
+    qualify_live_entry_v2,
+    square_off_intraday_positions,
+    expire_intraday_positions_after_session,
+)
 from sector_classifications import SectorClassificationError, SectorClassificationService
 
 
@@ -68,8 +78,112 @@ logger = logging.getLogger(__name__)
 _STREAM_UNIVERSE_ID = get_active_swing_universe_id()
 _STREAM_UNIVERSE_SYMBOLS = None
 _STREAM_RECOVERY_LAST_ATTEMPT = 0.0
+_INTRADAY_SIGNAL_CHECK_LOCK = threading.RLock()
+_INTRADAY_LAST_SIGNAL_CHECK_MINUTE = {}
 
 kite_live_stream.add_tick_listener(process_live_quote_observation)
+
+
+def _process_live_intraday_quote(observation):
+    if not isinstance(observation, dict) or observation.get("source") != "kite_connect_websocket":
+        return
+    try:
+        path = PROJECT_ROOT / "data" / "intraday_risk_config.json"
+        config = IntradayRiskConfig(**json.loads(path.read_text(encoding="utf-8"))).validate() if path.is_file() else IntradayRiskConfig().validate()
+        process_intraday_live_quote_observation(observation, config=config)
+        if not config.automatic_paper_trading_enabled or not config.allow_unvalidated_experimental:
+            return
+        symbol = str(observation.get("symbol", "")).upper()
+        if observation.get("timestamp_basis") != "exchange" or not observation.get("exchange_timestamp"):
+            return
+        quote_time = datetime.fromisoformat(str(observation["exchange_timestamp"]).replace("Z", "+00:00"))
+        bar_minute = quote_time.astimezone(IST).strftime("%Y-%m-%dT%H:%M")
+        with _INTRADAY_SIGNAL_CHECK_LOCK:
+            if _INTRADAY_LAST_SIGNAL_CHECK_MINUTE.get(symbol) == bar_minute:
+                return
+            _INTRADAY_LAST_SIGNAL_CHECK_MINUTE[symbol] = bar_minute
+            if len(_INTRADAY_LAST_SIGNAL_CHECK_MINUTE) > 5000:
+                _INTRADAY_LAST_SIGNAL_CHECK_MINUTE.clear()
+        universe = set(load_nifty100_universe())
+        if symbol not in universe:
+            return
+        quote = next((row for row in kite_live_stream.latest_quotes()
+                      if row.get("symbol") == symbol and row.get("fresh") is True), None)
+        if not quote:
+            return
+        all_quotes = kite_live_stream.latest_quotes()
+        context = summarize_live_market_context(all_quotes, universe=universe)
+        try:
+            benchmark_change = float(context["nifty50_change_pct"])
+            breadth = float(context["nifty100_advancing_pct"])
+            price = float(observation["last_price"])
+            previous_close = float(quote["ohlc"]["close"])
+            gap = (float(quote["ohlc"]["open"]) / previous_close - 1.0) * 100
+            volume = float(quote.get("volume") or 0)
+            turnover = price * volume
+            spread = float(quote["best_ask"]) - float(quote["best_bid"])
+            spread_pct = spread / ((float(quote["best_ask"]) + float(quote["best_bid"])) / 2) * 100
+            if not all(map(lambda value: value == value and abs(value) != float("inf"),
+                           (benchmark_change, breadth, price, previous_close, gap,
+                            turnover, spread_pct))) or previous_close <= 0:
+                return
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
+            return
+        # Entry qualification is stock-specific. Broad-market direction and
+        # breadth still size the risk below, but must not veto an individual
+        # Nifty 100 breakout when that stock passes its own liquidity/gap rules.
+        if (abs(gap) > 3.0 or spread_pct > config.maximum_spread_pct
+                or turnover < config.minimum_average_daily_traded_value):
+            return
+        bars = kite_live_stream.intraday_bars(1, include_forming=False, symbol=symbol)
+        signals = evaluate_live_forward_signals(symbol, bars)
+        for event in signals:
+            event_time = datetime.fromisoformat(event["signal_timestamp"])
+            event_time = event_time.replace(tzinfo=IST) if event_time.tzinfo is None else event_time
+            # A symbol's first tick in the next minute may arrive late. The
+            # quote itself still has the stricter three-second freshness gate.
+            if not 0 <= (quote_time.astimezone(IST) - event_time.astimezone(IST)).total_seconds() <= 60:
+                continue
+            if not qualify_live_entry_v2(event["strategy_id"], bars, event["signal_timestamp"])["qualified"]:
+                continue
+            try:
+                live_vwap = float(quote.get("average_price") or 0)
+            except (TypeError, ValueError):
+                live_vwap = 0.0
+            if (event["strategy_id"] == "vwap_reclaim_breakout"
+                    and (live_vwap <= 0 or price <= live_vwap)):
+                continue
+            stop = min(event["signal_bar_low"], price * 0.995)
+            if stop <= 0 or stop >= price:
+                continue
+            target = target_price_for_minimum_net_reward_risk(
+                price, stop, config.minimum_net_reward_risk)
+            signal = {
+                **event, "entry_confirmed": True, "entry_price": price,
+                "signal_vwap": live_vwap,
+                "stop_loss": stop,
+                "target_price": target,
+                "exchange_timestamp": observation["exchange_timestamp"],
+                "timestamp_basis": "exchange",
+                "quote_age_seconds": float(quote.get("age_seconds", 99)),
+                "liquidity_qualified": True, "market_filters_passed": True,
+                "market_risk_mode": "REDUCED" if benchmark_change < 0 or breadth < 50 else "STANDARD",
+                "confidence_pct": 0,
+            }
+            enter_intraday_paper_trade(signal, config=config)
+    except Exception as error:
+        logger.warning("Intraday paper exit monitor failed for %s (%s)",
+                       observation.get("symbol", "unknown"), type(error).__name__)
+
+
+kite_live_stream.add_tick_listener(_process_live_intraday_quote)
+
+
+def _square_off_due_intraday_positions():
+    path = PROJECT_ROOT / "data" / "intraday_risk_config.json"
+    config = (IntradayRiskConfig(**json.loads(path.read_text(encoding="utf-8"))).validate()
+              if path.is_file() else IntradayRiskConfig().validate())
+    return square_off_intraday_positions(kite_live_stream.latest_quotes(), config=config)
 
 
 def _process_live_swing_entry(observation):
@@ -107,6 +221,17 @@ async def _automatic_paper_quote_subscriptions():
                 await asyncio.to_thread(_start_daily_scan_refresh, _expected_session())
             except Exception as error:
                 logger.warning("Automatic Kite historical scan check failed (%s)", type(error).__name__)
+        try:
+            squareoff = await asyncio.to_thread(_square_off_due_intraday_positions)
+            if squareoff.get("pending_symbols"):
+                logger.error("Intraday square-off is waiting for fresh quotes for: %s",
+                             ", ".join(squareoff["pending_symbols"]))
+            expired = await asyncio.to_thread(expire_intraday_positions_after_session)
+            if expired:
+                logger.error("Prior-session intraday positions expired without realized P&L: %s",
+                             ", ".join(row["symbol"] for row in expired))
+        except Exception as error:
+            logger.warning("Intraday square-off reconciliation failed (%s)", type(error).__name__)
         await asyncio.sleep(15)
 
 
@@ -635,7 +760,7 @@ def ensure_paper_position_stream():
 
 
 def _ensure_paper_position_stream():
-    """Keep the selected swing universe and eligible paper positions on one read-only Kite stream."""
+    """Keep swing, intraday Nifty 100, and paper positions on one read-only Kite stream."""
     global _STREAM_UNIVERSE_ID, _STREAM_UNIVERSE_SYMBOLS, _STREAM_RECOVERY_LAST_ATTEMPT
     trades = get_forward_book()["trades"]
     today = datetime.now(IST).date()
@@ -655,12 +780,17 @@ def _ensure_paper_position_stream():
         universe_symbols = set(load_swing_universe(universe_id))
     except (OSError, ValueError):
         universe_symbols = set()
+    try:
+        intraday_symbols = set(load_nifty100_universe())
+    except (OSError, ValueError):
+        intraday_symbols = set()
     if _STREAM_UNIVERSE_SYMBOLS is None:
         _STREAM_UNIVERSE_SYMBOLS = set(universe_symbols)
     existing = kite_live_stream.status()
     already = set(existing.get("symbols", []))
     extra_symbols = already - set(_STREAM_UNIVERSE_SYMBOLS)
-    symbols = sorted(universe_symbols | position_symbols | entry_symbols | extra_symbols)
+    required_symbols = position_symbols | entry_symbols
+    symbols = sorted(universe_symbols | intraday_symbols | required_symbols | extra_symbols | {"NIFTY 50"})
     if not symbols:
         return {**kite_live_stream.status(), "paper_position_symbols": [], "paper_entry_symbols": [],
                 "automatic_monitoring": True, "universe_subscription_status": "UNIVERSE_UNAVAILABLE"}
@@ -673,12 +803,19 @@ def _ensure_paper_position_stream():
             token_by_symbol = {
                 str(row.get("tradingsymbol", "")).strip().upper(): int(row["instrument_token"])
                 for row in csv.DictReader(source)
-                if row.get("exchange") == "NSE" and row.get("segment") == "NSE"
-                and row.get("instrument_type") == "EQ" and row.get("instrument_token", "").isdigit()
+                if row.get("exchange") == "NSE"
+                and ((row.get("segment") == "NSE" and row.get("instrument_type") == "EQ")
+                     or (row.get("segment") == "INDICES" and row.get("tradingsymbol") == "NIFTY 50"))
+                and row.get("instrument_token", "").isdigit()
             }
-        missing = [symbol for symbol in symbols if symbol not in token_by_symbol]
+        missing = sorted(required_symbols - set(token_by_symbol))
         if missing:
             raise HTTPException(status_code=422, detail=f"Symbols are absent from the current NSE EQ master: {', '.join(missing[:10])}")
+        qualified_universe_symbols = universe_symbols & set(token_by_symbol)
+        qualified_intraday_symbols = intraday_symbols & set(token_by_symbol)
+        market_benchmark_symbols = {"NIFTY 50"} & set(token_by_symbol)
+        symbols = sorted(required_symbols | extra_symbols | qualified_universe_symbols
+                         | qualified_intraday_symbols | market_benchmark_symbols)
         existing = kite_live_stream.status()
         already = set(existing.get("symbols", []))
         instruments = {symbol: token_by_symbol[symbol] for symbol in symbols if symbol not in already}
@@ -715,7 +852,9 @@ def _ensure_paper_position_stream():
         return {**status, "paper_position_symbols": sorted(position_symbols),
                 "paper_entry_symbols": sorted(entry_symbols), "automatic_monitoring": True,
                 "universe_subscription_status": "SUBSCRIBED",
-                "universe_id": universe_id, "universe_symbols": len(universe_symbols)}
+                "universe_id": universe_id, "universe_symbols": len(universe_symbols),
+                "intraday_universe_symbols": len(qualified_intraday_symbols),
+                "market_benchmark_subscribed": bool(market_benchmark_symbols)}
     except KiteMarketDataError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
     except (OSError, ValueError, RuntimeError) as error:
@@ -761,6 +900,166 @@ def kite_stream_intraday(interval_minutes: int = 1):
     return {"interval_minutes": interval_minutes,
             "bars": kite_live_stream.intraday_bars(interval_minutes),
             "coverage": "ticks_observed_only", "live_orders_enabled": False}
+
+
+def _intraday_config_path():
+    return PROJECT_ROOT / "data" / "intraday_risk_config.json"
+
+
+def _load_intraday_risk_config():
+    path = _intraday_config_path()
+    if not path.is_file():
+        return IntradayRiskConfig().validate()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return IntradayRiskConfig(**raw).validate()
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+        raise HTTPException(status_code=503, detail="Intraday risk configuration is invalid") from error
+
+
+@app.get("/api/intraday/research")
+def intraday_research():
+    """Publish candidate families and current evidence gaps, without invented metrics."""
+    coverage = audit_local_intraday_observations(PROJECT_ROOT / "data" / "kite_market_data" / "ticks")
+    results = [{
+        "strategy_id": strategy_id, "strategy_name": name,
+        "status": "INSUFFICIENT_DATA", "validation_status": "RESEARCH_ONLY",
+        "reason": "No eligible complete historical intraday candle bundle with point-in-time universe and verified price adjustments.",
+        "total_trades": None, "win_rate_pct": None, "net_profit": None,
+        "profit_factor": None, "average_win": None, "average_loss": None,
+        "expectancy": None, "maximum_drawdown": None,
+        "out_of_sample": None, "stocks_tested": None,
+    } for strategy_id, name in INTRADAY_STRATEGIES.items()]
+    return {"status": "INSUFFICIENT_DATA", "accepted": [], "maximum_accepted": 5,
+            "coverage": coverage, "leaderboard": results,
+            "live_orders_enabled": False}
+
+
+@app.get("/api/intraday/scanner")
+def intraday_scanner():
+    """Dedicated scanner status; unqualified symbols are never backfilled."""
+    try:
+        universe = set(load_nifty100_universe())
+        manifest = get_verified_nifty100_manifest()
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        return {"status": "INVALID_UNIVERSE", "message": str(error), "candidates": [],
+                "live_analysis": [], "qualified_count": 0, "maximum_results": 10,
+                "live_orders_enabled": False}
+    stream = kite_live_stream.status()
+    all_quotes = kite_live_stream.latest_quotes()
+    fresh_ltp_by_symbol = {
+        str(quote.get("symbol", "")).upper(): float(quote["last_price"])
+        for quote in all_quotes
+        if quote.get("fresh") is True and quote.get("last_price") is not None
+        and quote.get("age_seconds") is not None and float(quote["age_seconds"]) <= 3
+    }
+    quotes = [quote for quote in all_quotes
+              if quote.get("symbol") in universe and quote.get("fresh") is True
+              and quote.get("exchange_timestamp")]
+    market_filters = summarize_live_market_context(all_quotes, universe=universe)
+    live_analysis = build_live_stock_analysis(
+        quotes, universe=universe,
+        nifty50_change_pct=market_filters.get("nifty50_change_pct"), limit=10)
+    session_bars = {symbol: kite_live_stream.intraday_bars(
+        1, include_forming=False, symbol=symbol) for symbol in universe}
+    readiness = {"opening_range_breakout": 0, "vwap_reclaim_breakout": 0,
+                 "ema_trend_continuation": 0}
+    for bars in session_bars.values():
+        if not bars:
+            continue
+        first_stamp = datetime.fromisoformat(bars[0]["minute_utc"]).astimezone(IST)
+        opening = [row for row in bars if (lambda stamp: stamp.hour == 9 and 15 <= stamp.minute < 30)(
+            datetime.fromisoformat(row["minute_utc"]).astimezone(IST))]
+        if first_stamp.hour == 9 and first_stamp.minute == 15 and len(opening) == 15:
+            readiness["opening_range_breakout"] += 1
+        if (len(bars) >= 2 and all(float(row.get("average_price") or 0) > 0 for row in bars[-2:])):
+            readiness["vwap_reclaim_breakout"] += 1
+        if len(bars) >= 21:
+            readiness["ema_trend_continuation"] += 1
+    strategy_readiness = [{
+        "strategy_id": strategy_id, "strategy_name": INTRADAY_STRATEGIES[strategy_id],
+        "ready_symbols": ready_count, "universe_symbols": len(universe),
+        "readiness_note": ("Needs complete 09:15–09:29 opening candles" if strategy_id == "opening_range_breakout"
+                           else "Needs current session VWAP snapshots" if strategy_id == "vwap_reclaim_breakout"
+                           else "Needs at least 21 completed one-minute candles"),
+    } for strategy_id, ready_count in readiness.items()]
+    risk_config = _load_intraday_risk_config()
+    intraday_book = get_forward_book(trading_mode="intraday")
+    strategy_groups = {}
+    for trade in intraday_book["trades"]:
+        version = str(trade.get("strategy_version") or "")
+        strategy_id = version.split(":", 2)[1] if version.startswith("intraday:") else "unknown"
+        rule_version = version.rsplit(":", 1)[-1] if version.startswith("intraday:") else "unknown"
+        strategy_groups.setdefault((strategy_id, rule_version), []).append(trade)
+    strategy_performance = []
+    for (strategy_id, rule_version), trades in sorted(strategy_groups.items()):
+        closed = [trade for trade in trades if trade.get("status") == "CLOSED"
+                  and trade.get("net_pnl") is not None]
+        wins = [float(trade["net_pnl"]) for trade in closed if float(trade["net_pnl"]) > 0]
+        losses = [float(trade["net_pnl"]) for trade in closed if float(trade["net_pnl"]) < 0]
+        strategy_performance.append({
+            "strategy_id": f"{strategy_id}:{rule_version}",
+            "strategy_name": f"{INTRADAY_STRATEGIES.get(strategy_id, strategy_id)} ({rule_version.upper()})",
+            "trade_count": len(trades), "closed_count": len(closed),
+            "win_rate_pct": round(100 * len(wins) / len(closed), 2) if closed else None,
+            "net_pnl": round(sum(float(trade["net_pnl"]) for trade in closed), 2),
+            "profit_factor": round(sum(wins) / abs(sum(losses)), 3) if losses else ("infinite" if wins else None),
+            "forward_only": True, "historically_validated": False,
+        })
+    return {
+        "status": "NO_VALIDATED_STRATEGIES" if quotes else "WAITING_FOR_LIVE_DATA",
+        "message": ("Live quotes are available, but no candidate has passed historical validation."
+                    if quotes else "Waiting for fresh Nifty 100 Kite quotes; no stocks are filled in without qualification."),
+        "universe": "NIFTY100_EQ", "universe_count": len(universe),
+        "universe_snapshot_sha256": manifest.get("normalized_sha256"),
+        "stream_state": stream.get("state"), "stream_connected": stream.get("connected"),
+        "fresh_live_quote_count": len(quotes),
+        "market_filters": market_filters,
+        "live_analysis": live_analysis,
+        "paper_trial": {
+            "enabled": risk_config.automatic_paper_trading_enabled
+                and risk_config.allow_unvalidated_experimental,
+            "automatic_entries_enabled": risk_config.automatic_paper_trading_enabled,
+            "experimental_strategies_enabled": risk_config.allow_unvalidated_experimental,
+            "summary": intraday_book["summary"],
+            "strategy_performance": strategy_performance,
+            "strategy_readiness": strategy_readiness,
+            "trades": [{**trade, "ltp": fresh_ltp_by_symbol.get(str(trade.get("symbol", "")).upper())}
+                       for trade in intraday_book["trades"][:20]],
+            "live_orders_enabled": False,
+        },
+        "subscribed_universe_quote_count": sum(1 for quote in all_quotes
+                                                  if quote.get("symbol") in universe),
+        "market_benchmark_quote_available": any(
+            quote.get("symbol") == "NIFTY 50" and quote.get("fresh") is True
+            for quote in all_quotes),
+        "accepted_strategies": [], "candidates": [], "qualified_count": 0,
+        "maximum_results": 10, "last_updated": datetime.now(IST).isoformat(),
+        "live_orders_enabled": False,
+    }
+
+
+@app.get("/api/intraday/risk-config")
+def get_intraday_risk_config():
+    return _load_intraday_risk_config().snapshot()
+
+
+@app.put("/api/intraday/risk-config")
+def update_intraday_risk_config(body: dict):
+    current = _load_intraday_risk_config().snapshot()
+    if not isinstance(body, dict) or set(body) - set(current):
+        raise HTTPException(status_code=422, detail="Unknown intraday risk setting")
+    merged = {**current, **body}
+    try:
+        config = IntradayRiskConfig(**merged).validate()
+    except (ValueError, TypeError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    path = _intraday_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(config.snapshot(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    temporary.replace(path)
+    return config.snapshot()
 
 
 @app.post("/api/kite/instruments/refresh")
@@ -987,8 +1286,10 @@ def close_manual_position(position_id: int, body: ManualCloseRequest, db: Sessio
 
 
 @app.get("/api/forward-paper")
-def get_forward_paper():
-    book = get_forward_book()
+def get_forward_paper(trading_mode: str = "all"):
+    if trading_mode not in {"all", "swing", "intraday"}:
+        raise HTTPException(status_code=422, detail="trading_mode must be all, swing, or intraday")
+    book = get_forward_book(trading_mode=trading_mode)
     book["summary"]["mode"] = get_mode()
     book["summary"]["risk_profile"] = get_risk_profile()
     return book

@@ -5,7 +5,7 @@ import csv
 import json
 import threading
 import time
-from datetime import datetime, time as day_time
+from datetime import datetime, time as day_time, timedelta
 from pathlib import Path
 
 from breakout_analyzer import BREAKOUT_VOLUME_THRESHOLD, MAX_EXTENSION_PCT, MIN_CLOSE_POSITION
@@ -72,7 +72,6 @@ class LiveSwingScanner:
         except (OSError, ValueError):
             universe_count = 0
         quotes = {row["symbol"]: row for row in stream.latest_quotes()}
-        bars = {row["symbol"]: row for row in stream.latest_completed_bars(1)}
         now = now or datetime.now(IST)
         market_open = is_nse_trading_day(now.date()) and day_time(9, 15) <= now.time().replace(tzinfo=None) <= day_time(15, 30)
         output = []
@@ -94,12 +93,48 @@ class LiveSwingScanner:
             breakout = research.get("breakout_features") or {}
             average_volume = _number(breakout.get("average_daily_volume_20d"))
             volume_ratio = volume / average_volume if volume is not None and average_volume and average_volume > 0 else None
-            bar = bars.get(symbol)
+            session_fraction = None
+            time_adjusted_volume_ratio = None
+            try:
+                volume_stamp = datetime.fromisoformat(
+                    str(quote.get("exchange_timestamp", "")).replace("Z", "+00:00")
+                ) if quote else None
+                if volume_stamp is not None:
+                    volume_stamp = (volume_stamp.replace(tzinfo=IST) if volume_stamp.tzinfo is None
+                                    else volume_stamp.astimezone(IST))
+                    session_start = volume_stamp.replace(hour=9, minute=15, second=0, microsecond=0)
+                    elapsed_minutes = (volume_stamp - session_start).total_seconds() / 60
+                    if 0 <= elapsed_minutes <= 375:
+                        # The live feed has no historical same-time volume curve. Estimate
+                        # expected cumulative volume by linearly scaling the 20-day daily
+                        # average across the 375-minute NSE cash session, rather than
+                        # demanding 1.5x a full day's volume during an early breakout.
+                        session_fraction = max(1 / 375, elapsed_minutes / 375)
+                        if volume_ratio is not None:
+                            time_adjusted_volume_ratio = volume_ratio / session_fraction
+            except (TypeError, ValueError):
+                pass
+            try:
+                completed_bars = stream.intraday_bars(1, include_forming=False, symbol=symbol)
+            except TypeError:
+                # Keep compatibility with lightweight stream adapters that only
+                # expose the latest completed bar.
+                latest_bars = stream.latest_completed_bars(1)
+                completed_bars = [item for item in latest_bars if item.get("symbol") == symbol]
+            completed_bars = sorted(
+                (item for item in completed_bars if item.get("complete") is True),
+                key=lambda item: item.get("minute_utc", ""),
+            )
+            bar = completed_bars[-1] if completed_bars else None
+            previous_bar = completed_bars[-2] if len(completed_bars) >= 2 else None
             bar_age = None
             close_position = None
             bar_close = None
+            previous_bar_close = None
             bar_complete = bool(bar and bar.get("complete"))
             close_at_trigger = False
+            crossed_trigger = False
+            bar_fresh_for_entry = False
             strong_close = False
             candle_confirmed = False
             if bar:
@@ -108,10 +143,27 @@ class LiveSwingScanner:
                     bar_age = max(0.0, (now - bar_start).total_seconds())
                     candle_range = float(bar["high"]) - float(bar["low"])
                     bar_close = float(bar["close"])
+                    previous_bar_close = float(previous_bar["close"]) if previous_bar else None
                     close_position = ((float(bar["close"]) - float(bar["low"])) / candle_range) if candle_range > 0 else None
                     close_at_trigger = bool(trigger_price is not None and bar_close >= trigger_price)
+                    previous_bar_start = (datetime.fromisoformat(previous_bar["minute_utc"]).astimezone(IST)
+                                          if previous_bar else None)
+                    previous_bar_adjacent = bool(previous_bar_start is not None
+                                                 and previous_bar_start.date() == bar_start.date()
+                                                 and previous_bar_start + timedelta(minutes=1) == bar_start)
+                    crossed_trigger = bool(trigger_price is not None and previous_bar_adjacent
+                                           and previous_bar_close is not None
+                                           and previous_bar_close < trigger_price <= bar_close)
+                    quote_stamp = datetime.fromisoformat(
+                        str(quote.get("exchange_timestamp", "")).replace("Z", "+00:00")
+                    ) if quote else None
+                    if quote_stamp is not None:
+                        quote_stamp = quote_stamp.replace(tzinfo=IST) if quote_stamp.tzinfo is None else quote_stamp.astimezone(IST)
+                        seconds_after_close = (quote_stamp - (bar_start + timedelta(minutes=1))).total_seconds()
+                        bar_fresh_for_entry = 0 <= seconds_after_close <= 60
                     strong_close = bool(close_position is not None and close_position >= MIN_CLOSE_POSITION)
-                    candle_confirmed = bool(bar_complete and bar_age <= 120 and close_at_trigger and strong_close)
+                    candle_confirmed = bool(bar_complete and crossed_trigger and bar_fresh_for_entry
+                                             and close_at_trigger and strong_close)
                 except (KeyError, TypeError, ValueError):
                     candle_confirmed = False
             extension = ((price / pivot) - 1) * 100 if price is not None and pivot and pivot > 0 else None
@@ -130,9 +182,13 @@ class LiveSwingScanner:
             elif extension is not None and extension > MAX_EXTENSION_PCT:
                 state = "ENTRY_NO_LONGER_VALID"
             elif not candle_confirmed:
-                state = "WAITING_FOR_CANDLE_CONFIRMATION"
-            elif volume_ratio is None or volume_ratio < BREAKOUT_VOLUME_THRESHOLD:
-                state = "WAITING_FOR_VOLUME_CONFIRMATION"
+                state = ("ENTRY_NO_LONGER_VALID" if close_at_trigger
+                         and (not crossed_trigger or not bar_fresh_for_entry)
+                         else "WAITING_FOR_CANDLE_CONFIRMATION")
+            elif (time_adjusted_volume_ratio is None
+                  or time_adjusted_volume_ratio < BREAKOUT_VOLUME_THRESHOLD):
+                state = ("WAITING_FOR_VOLUME_CONFIRMATION" if bar_fresh_for_entry
+                         else "ENTRY_NO_LONGER_VALID")
             elif price >= target:
                 state = "ENTRY_NO_LONGER_VALID"
             else:
@@ -144,6 +200,8 @@ class LiveSwingScanner:
                 "live_volume": volume,
                 "average_daily_volume_20d": average_volume,
                 "live_volume_ratio_vs_20d_daily_avg": volume_ratio,
+                "session_volume_expectation_fraction": session_fraction,
+                "live_volume_ratio_vs_expected_by_now": time_adjusted_volume_ratio,
                 "pivot_price": pivot,
                 "breakout_level": trigger_price,
                 "stop_loss": stop,
@@ -153,6 +211,9 @@ class LiveSwingScanner:
                 "completed_1m_age_seconds": bar_age,
                 "completed_1m_complete": bar_complete,
                 "completed_1m_close_at_or_above_trigger": close_at_trigger,
+                "completed_1m_crossed_trigger": crossed_trigger,
+                "completed_1m_fresh_for_entry": bar_fresh_for_entry,
+                "completed_1m_previous_close": previous_bar_close,
                 "completed_1m_close_position": close_position,
                 "completed_1m_close_strength_pass": strong_close,
                 "completed_1m_timestamp": bar.get("minute_utc") if bar else None,
